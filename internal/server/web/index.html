@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>tablet-display</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #ddd; overflow: hidden;
+    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  #v { position: fixed; inset: 0; width: 100vw; height: 100vh; object-fit: contain; background: #000;
+    touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  #panel { position: fixed; left: 50%; top: 50%; transform: translate(-50%, -50%); max-width: 32em;
+    padding: 1.2em 1.4em; background: rgba(30,30,30,.92); border-radius: 12px; text-align: center; }
+  #panel.hidden { display: none; }
+  button { font: inherit; padding: .6em 1.2em; margin: .4em; border: 0; border-radius: 8px;
+    background: #3b82f6; color: #fff; }
+  button.secondary { background: #444; }
+  #status { margin: .4em 0 .8em; }
+  #hint { color: #999; font-size: 13px; }
+  #corner { position: fixed; right: 0; top: 0; width: 44px; height: 44px; z-index: 2; }
+</style>
+</head>
+<body>
+<video id="v" autoplay muted playsinline disablepictureinpicture></video>
+<!-- Tap the top-right corner three times to bring the panel back. -->
+<div id="corner"></div>
+<div id="panel">
+  <div id="status">Menyambungkan…</div>
+  <div>
+    <button id="go">Layar penuh</button>
+    <button id="hide" class="secondary">Tutup panel</button>
+  </div>
+  <div id="hint"></div>
+</div>
+<script>
+"use strict";
+const params = new URLSearchParams(location.search);
+const key = params.get("k") || "";
+const video = document.getElementById("v");
+const panel = document.getElementById("panel");
+const statusEl = document.getElementById("status");
+const hintEl = document.getElementById("hint");
+let pc = null, dc = null, info = null, retryTimer = null;
+
+function setStatus(s) { statusEl.textContent = s; }
+function api(path) { return path + "?k=" + encodeURIComponent(key); }
+
+// Ideal size for this tablet, so the virtual monitor matches it pixel-for-pixel.
+(function () {
+  const dpr = window.devicePixelRatio || 1;
+  const a = Math.round(screen.width * dpr), b = Math.round(screen.height * dpr);
+  hintEl.textContent = "Ukuran ideal untuk tablet ini (landscape): -size " +
+    Math.max(a, b) + "x" + Math.min(a, b) + ". Ketuk pojok kanan atas 3x untuk memunculkan panel ini lagi.";
+})();
+
+async function connect() {
+  clearTimeout(retryTimer);
+  if (pc) { try { pc.close(); } catch (e) {} }
+  setStatus("Menyambungkan…");
+  try {
+    const r = await fetch(api("/api/info"));
+    if (!r.ok) throw new Error(await r.text());
+    info = await r.json();
+
+    pc = new RTCPeerConnection({ iceServers: [] }); // same Wi-Fi: no STUN needed
+    pc.addTransceiver("video", { direction: "recvonly" });
+    dc = pc.createDataChannel("input", { ordered: true });
+    pc.ontrack = (e) => {
+      // Ask the browser to play as soon as frames arrive (Chrome).
+      try { e.receiver.playoutDelayHint = 0; } catch (_) {}
+      try { e.receiver.jitterBufferTarget = 0; } catch (_) {}
+      video.srcObject = e.streams[0] || new MediaStream([e.track]);
+      video.play().catch(() => {});
+    };
+    pc.onconnectionstatechange = () => {
+      const st = pc.connectionState;
+      if (st === "connected") setStatus("Tersambung: " + info.width + "x" + info.height + " @" + info.fps + "fps" + (info.input ? ", sentuhan aktif" : ", hanya tampilan"));
+      if (st === "failed" || st === "disconnected" || st === "closed") retry("Koneksi putus (" + st + ")");
+    };
+
+    await pc.setLocalDescription(await pc.createOffer());
+    await waitIce(pc, 2000);
+    const res = await fetch(api("/api/offer"), {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(pc.localDescription),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    await pc.setRemoteDescription(await res.json());
+  } catch (err) {
+    retry("Gagal: " + err.message);
+  }
+}
+
+function waitIce(pc, ms) {
+  if (pc.iceGatheringState === "complete") return Promise.resolve();
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    pc.addEventListener("icegatheringstatechange", () => {
+      if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); }
+    });
+  });
+}
+
+function retry(msg) {
+  setStatus(msg + ". Mencoba lagi…");
+  panel.classList.remove("hidden");
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(connect, 2000);
+}
+
+// ---- input --------------------------------------------------------------
+
+function send(m) { if (dc && dc.readyState === "open" && info && info.input) dc.send(JSON.stringify(m)); }
+
+// Map a pointer event to 0..1 inside the picture (object-fit: contain adds bars).
+function norm(e) {
+  const r = video.getBoundingClientRect();
+  const vw = video.videoWidth || (info && info.width) || r.width;
+  const vh = video.videoHeight || (info && info.height) || r.height;
+  const scale = Math.min(r.width / vw, r.height / vh);
+  const w = vw * scale, h = vh * scale;
+  const x0 = r.left + (r.width - w) / 2, y0 = r.top + (r.height - h) / 2;
+  return { x: (e.clientX - x0) / w, y: (e.clientY - y0) / h };
+}
+
+function isTouch(e) { return e.pointerType === "touch"; }
+
+video.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  video.setPointerCapture(e.pointerId);
+  const p = norm(e);
+  if (isTouch(e)) send({ t: "td", id: e.pointerId, x: p.x, y: p.y });
+  else send({ t: "pd", b: e.button, x: p.x, y: p.y });
+});
+video.addEventListener("pointermove", (e) => {
+  const p = norm(e);
+  if (isTouch(e)) send({ t: "tm", id: e.pointerId, x: p.x, y: p.y });
+  else send({ t: "pm", x: p.x, y: p.y });
+});
+function up(e) {
+  const p = norm(e);
+  if (isTouch(e)) send({ t: "tu", id: e.pointerId });
+  else if (e.type === "pointerup") send({ t: "pu", b: e.button, x: p.x, y: p.y });
+}
+video.addEventListener("pointerup", up);
+video.addEventListener("pointercancel", up);
+video.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  send({ t: "w", dx: Math.sign(e.deltaX), dy: Math.sign(e.deltaY) });
+}, { passive: false });
+video.addEventListener("contextmenu", (e) => e.preventDefault());
+// Block pinch-zoom / double-tap zoom on iPad Safari.
+document.addEventListener("gesturestart", (e) => e.preventDefault());
+
+// ---- panel / fullscreen -------------------------------------------------
+
+document.getElementById("go").onclick = async () => {
+  const el = document.documentElement;
+  try {
+    if (el.requestFullscreen) await el.requestFullscreen({ navigationUI: "hide" });
+    else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+  } catch (_) {}
+  try { await screen.orientation.lock("landscape"); } catch (_) {}
+  try { if (navigator.wakeLock) await navigator.wakeLock.request("screen"); } catch (_) {}
+  panel.classList.add("hidden");
+  video.play().catch(() => {});
+};
+document.getElementById("hide").onclick = () => panel.classList.add("hidden");
+
+let taps = [];
+document.getElementById("corner").addEventListener("pointerdown", () => {
+  const now = Date.now();
+  taps = taps.filter((t) => now - t < 800).concat(now);
+  if (taps.length >= 3) { panel.classList.remove("hidden"); taps = []; }
+});
+
+connect();
+</script>
+</body>
+</html>

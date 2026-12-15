@@ -1,0 +1,244 @@
+// Package encoder turns a display source into an H.264 stream by running a
+// gst-launch-1.0 child process.
+//
+// Running GStreamer as a child process (instead of cgo bindings) keeps the
+// Go side pure Go: it cross-compiles, and a crash in a video driver cannot
+// take the server down. The child writes GDP-framed buffers (gdppay) to
+// stdout, so every read gives us exactly one H.264 access unit with its
+// timestamp, without waiting for the next frame to find the boundary.
+package encoder
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Frame is one encoded H.264 access unit in Annex-B format.
+type Frame struct {
+	Data     []byte
+	PTS      time.Duration // presentation time from GStreamer; -1 if unknown
+	Keyframe bool
+}
+
+// Config for the encoder pipeline.
+type Config struct {
+	Source        string // gst-launch fragment from display.Session
+	Width, Height int
+	FPS           int
+	BitrateKbps   int
+	Encoder       string // preset name, see Presets
+	// Custom, if set, replaces the encoder element(s) entirely, e.g.
+	// "nvh264enc preset=low-latency-hq bitrate=8000".
+	Custom string
+	// GOP is the keyframe interval in frames. A new viewer has to wait for
+	// the next keyframe before the picture shows.
+	GOP int
+}
+
+// Presets maps encoder names to gst-launch fragments. %[1]d = bitrate kbps,
+// %[2]d = GOP length in frames.
+var Presets = map[string]string{
+	// Software, works everywhere, decent CPU use at 1080p30.
+	"x264": "x264enc tune=zerolatency speed-preset=ultrafast bitrate=%[1]d key-int-max=%[2]d bframes=0",
+	// Cisco's software encoder; on Fedora this is often available when x264 isn't.
+	"openh264": "openh264enc bitrate=%[1]d000 gop-size=%[2]d complexity=low rate-control=bitrate",
+	// Intel/AMD hardware encoding via VA-API (GStreamer 1.22+ "va" plugin).
+	"va": "vah264enc bitrate=%[1]d key-int-max=%[2]d b-frames=0",
+}
+
+// Pipeline returns the gst-launch pipeline description.
+func (c Config) Pipeline() (string, error) {
+	enc := c.Custom
+	if enc == "" {
+		tmpl, ok := Presets[c.Encoder]
+		if !ok {
+			return "", fmt.Errorf("encoder %q tidak dikenal (pilihan: x264, openh264, va, atau pakai -encoder-pipeline)", c.Encoder)
+		}
+		enc = fmt.Sprintf(tmpl, c.BitrateKbps, c.GOP)
+	}
+	// 1. caps right after the source: for a Mutter virtual monitor these
+	//    caps decide the monitor's size.
+	// 2. videorate gives a steady frame rate; leaky queue drops frames
+	//    instead of adding latency when the encoder falls behind.
+	// 3. constrained-baseline H.264 is what every browser can decode.
+	// 4. gdppay frames each access unit for us (see package doc).
+	return strings.Join([]string{
+		c.Source,
+		fmt.Sprintf("video/x-raw,width=%d,height=%d,max-framerate=%d/1", c.Width, c.Height, c.FPS),
+		"videoconvert",
+		"videorate",
+		fmt.Sprintf("video/x-raw,format=I420,framerate=%d/1", c.FPS),
+		"queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream",
+		enc,
+		"video/x-h264,profile=constrained-baseline",
+		"h264parse config-interval=-1",
+		"video/x-h264,stream-format=byte-stream,alignment=au",
+		"gdppay",
+		"fdsink fd=1 sync=false",
+	}, " ! "), nil
+}
+
+// Run starts the pipeline and calls onFrame for every access unit until ctx
+// is cancelled or the process exits. It returns the process error, with
+// GStreamer's own error messages attached.
+func Run(ctx context.Context, cfg Config, onFrame func(Frame)) error {
+	pipeline, err := cfg.Pipeline()
+	if err != nil {
+		return err
+	}
+	log.Printf("encoder: gst-launch-1.0 -q %s", pipeline)
+	// gst-launch-1.0 escapes spaces inside each argument, so the pipeline
+	// must be passed as separate words, not one string.
+	cmd := exec.CommandContext(ctx, "gst-launch-1.0", append([]string{"-q", "-e"}, SplitArgs(pipeline)...)...)
+	cmd.WaitDelay = 3 * time.Second
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	stderr := &tailBuffer{max: 4096}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("gst-launch-1.0 tidak bisa dijalankan (sudah install gstreamer1.0-tools?): %w", err)
+	}
+	readErr := ReadGDP(stdout, onFrame)
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if waitErr == nil && readErr != nil && !errors.Is(readErr, io.EOF) {
+		waitErr = readErr
+	}
+	if waitErr == nil {
+		waitErr = errors.New("pipeline berhenti")
+	}
+	if msg := strings.TrimSpace(stderr.String()); msg != "" {
+		return fmt.Errorf("%w\n--- pesan GStreamer ---\n%s", waitErr, msg)
+	}
+	return waitErr
+}
+
+// GDP (GStreamer Data Protocol 1.0) header layout, all big-endian:
+//
+//	0  version major/minor, flags, padding (4 bytes)
+//	4  payload type (uint16): 1 = buffer, 2 = caps, >=64 = event
+//	6  payload length (uint32)
+//	10 timestamp ns (uint64, all ones = none)
+//	18 duration, offset, offset_end (3x uint64)
+//	42 buffer flags (uint16)
+//	44 padding, header CRC, payload CRC
+const (
+	gdpHeaderLen           = 62
+	gdpTypeBuffer          = 1
+	gstBufferFlagDeltaUnit = 1 << 13
+	maxFrameBytes          = 32 << 20
+)
+
+// ReadGDP reads GDP-framed buffers from r and calls onFrame for every buffer
+// payload. Caps and events are skipped.
+func ReadGDP(r io.Reader, onFrame func(Frame)) error {
+	br := bufio.NewReaderSize(r, 1<<20)
+	hdr := make([]byte, gdpHeaderLen)
+	for {
+		if _, err := io.ReadFull(br, hdr); err != nil {
+			return err
+		}
+		if hdr[0] != 1 {
+			return fmt.Errorf("bukan stream GDP 1.x (versi %d.%d)", hdr[0], hdr[1])
+		}
+		typ := binary.BigEndian.Uint16(hdr[4:6])
+		n := binary.BigEndian.Uint32(hdr[6:10])
+		if n > maxFrameBytes {
+			return fmt.Errorf("frame GDP terlalu besar: %d byte", n)
+		}
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(br, payload); err != nil {
+			return err
+		}
+		if typ != gdpTypeBuffer || n == 0 {
+			continue
+		}
+		pts := time.Duration(-1)
+		if ts := binary.BigEndian.Uint64(hdr[10:18]); ts != ^uint64(0) {
+			pts = time.Duration(ts)
+		}
+		flags := binary.BigEndian.Uint16(hdr[42:44])
+		onFrame(Frame{
+			Data:     payload,
+			PTS:      pts,
+			Keyframe: flags&gstBufferFlagDeltaUnit == 0 || containsIDR(payload),
+		})
+	}
+}
+
+// containsIDR reports whether an Annex-B access unit has an IDR slice.
+func containsIDR(au []byte) bool {
+	for i := 0; i+3 < len(au); i++ {
+		if au[i] == 0 && au[i+1] == 0 && au[i+2] == 1 {
+			if au[i+3]&0x1f == 5 {
+				return true
+			}
+			i += 2
+		}
+	}
+	return false
+}
+
+// tailBuffer keeps the last max bytes written to it.
+type tailBuffer struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func (t *tailBuffer) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.buf = append(t.buf, p...)
+	if len(t.buf) > t.max {
+		t.buf = t.buf[len(t.buf)-t.max:]
+	}
+	return len(p), nil
+}
+
+func (t *tailBuffer) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.buf)
+}
+
+// SplitArgs splits a gst-launch description into words like a shell would
+// for double quotes: `font-desc="Sans 48"` stays one word, quotes removed.
+func SplitArgs(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inQuote, have := false, false
+	for _, r := range s {
+		switch {
+		case r == '"':
+			inQuote = !inQuote
+			have = true
+		case (r == ' ' || r == '\t' || r == '\n') && !inQuote:
+			if have {
+				out = append(out, cur.String())
+				cur.Reset()
+				have = false
+			}
+		default:
+			cur.WriteRune(r)
+			have = true
+		}
+	}
+	if have {
+		out = append(out, cur.String())
+	}
+	return out
+}

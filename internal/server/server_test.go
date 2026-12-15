@@ -1,0 +1,197 @@
+package server_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/pion/rtp/codecs"
+	"github.com/pion/webrtc/v4"
+
+	"github.com/dimasanwaraziz/tablet-display/internal/display"
+	"github.com/dimasanwaraziz/tablet-display/internal/encoder"
+	"github.com/dimasanwaraziz/tablet-display/internal/server"
+)
+
+// fakeSession streams GStreamer's test pattern and records injected input.
+type fakeSession struct {
+	w, h int
+	mu   sync.Mutex
+	evs  []string
+}
+
+func (f *fakeSession) GStreamerSource() string {
+	return "videotestsrc is-live=true pattern=ball"
+}
+func (f *fakeSession) Size() (int, int)      { return f.w, f.h }
+func (f *fakeSession) Input() display.Input  { return f }
+func (f *fakeSession) Done() <-chan struct{} { return nil }
+func (f *fakeSession) Close() error          { return nil }
+func (f *fakeSession) rec(s string) error {
+	f.mu.Lock()
+	f.evs = append(f.evs, s)
+	f.mu.Unlock()
+	return nil
+}
+func (f *fakeSession) events() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.evs...)
+}
+func (f *fakeSession) PointerMove(x, y float64) error            { return f.rec("move") }
+func (f *fakeSession) PointerButton(display.Button, bool) error  { return f.rec("button") }
+func (f *fakeSession) Scroll(dx, dy int) error                   { return f.rec("scroll") }
+func (f *fakeSession) TouchDown(slot uint32, x, y float64) error { return f.rec("down") }
+func (f *fakeSession) TouchMove(slot uint32, x, y float64) error { return f.rec("touchmove") }
+func (f *fakeSession) TouchUp(slot uint32) error                 { return f.rec("up") }
+
+// TestEndToEnd runs the real GStreamer encoder with a test pattern, serves
+// it over WebRTC, connects a pion client the same way the web page does,
+// checks that H.264 keyframes and frames arrive, and sends touch input back.
+func TestEndToEnd(t *testing.T) {
+	if _, err := exec.LookPath("gst-launch-1.0"); err != nil {
+		t.Skip("gst-launch-1.0 not installed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sess := &fakeSession{w: 640, h: 360}
+	srv, err := server.New(server.Config{Token: "secret", UDPPort: 18787, FPS: 30, Session: sess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	go func() {
+		err := encoder.Run(ctx, encoder.Config{
+			Source: sess.GStreamerSource(), Width: 640, Height: 360, FPS: 30,
+			BitrateKbps: 1000, Encoder: "x264", GOP: 30,
+		}, srv.WriteFrame)
+		if ctx.Err() == nil {
+			t.Errorf("encoder: %v", err)
+		}
+	}()
+	hs := httptest.NewServer(srv)
+	defer hs.Close()
+
+	// Wrong token is refused.
+	if r, err := http.Get(hs.URL + "/api/info?k=nope"); err != nil || r.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad token, got %v %v", r.StatusCode, err)
+	}
+	// Page is served.
+	if r, err := http.Get(hs.URL + "/"); err != nil || r.StatusCode != 200 {
+		t.Fatalf("index: %v %v", r.StatusCode, err)
+	}
+
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	dc, err := pc.CreateDataChannel("input", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dcOpen := make(chan struct{})
+	dc.OnOpen(func() { close(dcOpen) })
+
+	type stats struct{ frames, keyframes int }
+	got := make(chan stats, 1)
+	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		var st stats
+		var h264 codecs.H264Packet
+		var au []byte
+		for {
+			pkt, _, err := tr.ReadRTP()
+			if err != nil {
+				return
+			}
+			nal, err := h264.Unmarshal(pkt.Payload)
+			if err != nil {
+				continue
+			}
+			au = append(au, nal...)
+			if pkt.Marker { // end of access unit
+				st.frames++
+				if bytes.Contains(au, []byte{0, 0, 0, 1, 0x65}) || bytes.Contains(au, []byte{0, 0, 1, 0x65}) {
+					st.keyframes++
+				}
+				au = au[:0]
+				if st.keyframes >= 1 && st.frames >= 15 {
+					got <- st
+					return
+				}
+			}
+		}
+	})
+
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-gathered
+	body, _ := json.Marshal(pc.LocalDescription())
+	resp, err := http.Post(hs.URL+"/api/offer?k=secret", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("offer: %v %v", resp.Status, err)
+	}
+	var answer webrtc.SessionDescription
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetRemoteDescription(answer); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case st := <-got:
+		t.Logf("received %d frames, %d keyframes", st.frames, st.keyframes)
+	case <-ctx.Done():
+		t.Fatal("no video frames received")
+	}
+
+	select {
+	case <-dcOpen:
+	case <-ctx.Done():
+		t.Fatal("data channel did not open")
+	}
+	for _, m := range []string{
+		`{"t":"td","id":5,"x":0.5,"y":0.5}`,
+		`{"t":"tm","id":5,"x":0.6,"y":0.5}`,
+		`{"t":"tu","id":5}`,
+		`{"t":"pd","b":0,"x":0.1,"y":0.1}`,
+	} {
+		if err := dc.SendText(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	want := []string{"down", "touchmove", "up", "move", "button"}
+	for time.Now().Before(deadline) && len(sess.events()) < len(want) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if evs := sess.events(); len(evs) != len(want) {
+		t.Fatalf("input events = %v, want %v", evs, want)
+	} else {
+		for i := range want {
+			if evs[i] != want[i] {
+				t.Fatalf("input events = %v, want %v", evs, want)
+			}
+		}
+	}
+	if n := srv.Viewers(); n != 1 {
+		t.Fatalf("viewers = %d, want 1", n)
+	}
+}
