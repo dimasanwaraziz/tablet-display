@@ -231,14 +231,12 @@ func (s *session) loop() {
 }
 
 func (s *session) GStreamerSource() string {
-	// The virtual monitor takes the size we ask for in the caps right
-	// after this source. keepalive-time re-sends the last frame when the
-	// desktop is idle, so a new viewer still gets frames and a keyframe.
-	keepalive := 1000 / s.fps
-	if keepalive < 10 {
-		keepalive = 10
-	}
-	return fmt.Sprintf("pipewiresrc path=%d do-timestamp=true always-copy=true keepalive-time=%d", s.node, keepalive)
+	// The virtual monitor takes the size and the maximum frame rate we ask
+	// for in the caps right after this source. Mutter only sends a frame
+	// when something on the monitor changed, so an idle desktop costs
+	// almost nothing to encode. keepalive-time re-sends the last frame once
+	// a second while idle, which keeps the stream and the stats alive.
+	return fmt.Sprintf("pipewiresrc path=%d do-timestamp=true always-copy=true keepalive-time=1000", s.node)
 }
 
 func (s *session) Size() (int, int) { return s.w, s.h }

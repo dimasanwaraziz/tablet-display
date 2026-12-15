@@ -123,6 +123,7 @@ sudo ufw allow 8787/udp
 - **Resolusi:** `-size LEBARxTINGGI`, misalnya `-size 1280x800`. Halaman di tablet menampilkan ukuran yang pas untuk layarnya. Skala diatur di Settings > Displays.
 - **FPS:** `-fps 60` (default 30, maksimal 120). Lebih mulus, tapi PC meng-encode dua kali lebih banyak.
 - **Delay:** lewat Wi-Fi tidak bisa nol. Yang paling membantu: `-size` sesuai tablet, `-encoder va` (encode di GPU Intel/AMD), `-bitrate` lebih kecil, dan Wi-Fi 5 GHz.
+- **Hanya saat layar berubah:** seperti Chrome Remote Desktop, frame hanya di-encode kalau ada yang berubah di monitor virtual (plus satu frame per detik saat diam). Layar diam hampir tidak memakai CPU. Tablet yang baru tersambung langsung menerima frame sejak keyframe terakhir, jadi gambarnya muncul walau layar sedang diam.
 - **Beban PC:** konversi warna (BGRx ke YUV) memakai semua core CPU; di tes 2800x1840 dengan 4 core turun dari sekitar 10 ms ke 4 ms per frame. Dengan `-encoder va`, konversi dan encode sama-sama di GPU (`vapostproc` + `vah264enc`).
 - **Memasang encoder GPU (Ubuntu):** `sudo apt install vainfo gstreamer1.0-plugins-bad` plus `intel-media-va-driver-non-free` (Intel) atau `mesa-va-drivers` (AMD). Cek `vainfo | grep -i h264` harus ada `VAEntrypointEncSlice` atau `EncSliceLP`, lalu `rm -rf ~/.cache/gstreamer-1.0` dan `gst-inspect-1.0 vah264enc`.
 
@@ -131,7 +132,7 @@ sudo ufw allow 8787/udp
 | Baris | Artinya |
 |---|---|
 | Perkiraan delay | antrian PC + setengah rtt + buffer + decode + 1 frame. Perkiraan, tanpa waktu tangkap layar dan tampil di layar tablet. |
-| PC | fps yang keluar dari encoder dibanding target, jeda terlama antar-frame, dan antrian (berapa ms encoder tertinggal; 0 = sanggup). |
+| PC | fps yang keluar dari encoder (turun saat layar diam, maksimal sebesar `-fps`) dan antrian (berapa ms encoder tertinggal; 0 = sanggup). |
 | Wi-Fi | rtt lewat data channel, paket hilang, bitrate yang diterima. |
 | Tablet | fps yang di-decode, jitter buffer, waktu decode per frame, frame yang dibuang. |
 | Penyebab utama | tebakan kasar dari angka di atas, dengan saran. |

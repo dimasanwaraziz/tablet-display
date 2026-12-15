@@ -67,8 +67,10 @@ func (c Config) Pipeline() (string, error) {
 	}
 	// 1. caps right after the source: for a Mutter virtual monitor these
 	//    caps decide the monitor's size.
-	// 2. videorate gives a steady frame rate; leaky queue drops frames
-	//    instead of adding latency when the encoder falls behind.
+	//    Its max-framerate caps the frame rate; frames only come when the
+	//    screen changes, so there is no videorate filling in copies.
+	// 2. the leaky queue drops frames instead of adding latency when the
+	//    encoder falls behind.
 	// 3. constrained-baseline H.264 is what every browser can decode.
 	// 4. gdppay frames each access unit for us (see package doc).
 	parts := []string{
@@ -95,19 +97,15 @@ func (c Config) Pipeline() (string, error) {
 //   - otherwise videoconvert uses every CPU core (n-threads=0) and skips
 //     dithering, which only matters for low bit depths.
 func (c Config) convert() []string {
-	rate := fmt.Sprintf("framerate=%d/1", c.FPS)
 	if c.Custom == "" && c.Encoder == "va" {
 		return []string{
-			"videorate",
-			"video/x-raw," + rate,
 			"vapostproc",
 			"video/x-raw(memory:VAMemory),format=NV12",
 		}
 	}
 	return []string{
 		"videoconvert n-threads=0 dither=none",
-		"videorate",
-		"video/x-raw,format=I420," + rate,
+		"video/x-raw,format=I420",
 	}
 }
 

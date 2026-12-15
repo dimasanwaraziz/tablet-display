@@ -57,7 +57,12 @@ type Server struct {
 	viewers map[*viewer]struct{}
 	lastPTS time.Duration
 	stats   encStats
+	// gop holds every frame since the last keyframe. Frames only come when
+	// the screen changes, so the next keyframe can be far away; a new
+	// viewer gets this burst at once and shows the current picture.
+	gop []encoder.Frame
 
+	udpMux    ice.UDPMux
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -65,7 +70,8 @@ type Server struct {
 type viewer struct {
 	pc      *webrtc.PeerConnection
 	track   *webrtc.TrackLocalStaticSample
-	started bool // got a keyframe already
+	writeMu sync.Mutex // keeps frames in order: catch-up burst, then live
+	started bool       // got a keyframe already; guarded by writeMu
 	remote  string
 	touches map[int]uint32 // browser pointerId -> touch slot
 	dc      *webrtc.DataChannel
@@ -102,6 +108,7 @@ func New(cfg Config) (*Server, error) {
 		mux:     http.NewServeMux(),
 		touch:   newSlotAllocator(),
 		viewers: map[*viewer]struct{}{},
+		udpMux:  udpMux,
 		done:    make(chan struct{}),
 	}
 	go s.statsLoop()
@@ -193,11 +200,8 @@ func (s *Server) addViewer(offer webrtc.SessionDescription, remote string) (*web
 		log.Printf("viewer %s: %s", remote, st)
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
-			s.mu.Lock()
-			s.viewers[v] = struct{}{}
-			n := len(s.viewers)
-			s.mu.Unlock()
-			log.Printf("viewer %s tersambung (%d viewer aktif); gambar muncul di keyframe berikutnya", remote, n)
+			n, sent := s.startViewer(v)
+			log.Printf("viewer %s tersambung (%d viewer aktif, %d frame awal dikirim)", remote, n, sent)
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateDisconnected:
 			s.removeViewer(v)
 		}
@@ -249,13 +253,42 @@ func (s *Server) removeViewer(v *viewer) {
 	log.Printf("viewer %s putus (%d viewer aktif)", v.remote, n)
 }
 
+// maxGOP caps the catch-up cache. With the GOP length the encoder is given
+// it never gets this long; it only guards against a custom encoder that
+// sends no keyframes.
+const maxGOP = 600
+
+// startViewer registers a connected viewer and sends it the frames since
+// the last keyframe, so the picture shows at once even on an idle screen.
+func (s *Server) startViewer(v *viewer) (viewers, sent int) {
+	v.writeMu.Lock()
+	defer v.writeMu.Unlock()
+	// Taking the cache and joining the viewer list in one step means every
+	// frame is sent exactly once: either in the burst or live afterwards.
+	s.mu.Lock()
+	gop := append([]encoder.Frame(nil), s.gop...)
+	s.viewers[v] = struct{}{}
+	viewers = len(s.viewers)
+	s.mu.Unlock()
+	if len(gop) == 0 || !gop[0].Keyframe {
+		return viewers, 0 // starts at the next keyframe instead
+	}
+	for _, f := range gop {
+		// A tiny duration so the browser shows the burst right away.
+		v.write(f, time.Millisecond)
+	}
+	v.started = true
+	return viewers, len(gop)
+}
+
 // WriteFrame sends one encoded access unit to every viewer. Viewers that
-// joined mid-stream start at the next keyframe.
+// joined with nothing cached start at the next keyframe.
 func (s *Server) WriteFrame(f encoder.Frame) {
 	dur := time.Second / time.Duration(s.cfg.FPS)
 	s.mu.Lock()
 	if f.PTS >= 0 && s.lastPTS > 0 {
-		if d := f.PTS - s.lastPTS; d > 0 && d < time.Second {
+		// Frames come only when the screen changes, so gaps can be long.
+		if d := f.PTS - s.lastPTS; d > 0 && d < 10*time.Second {
 			dur = d
 		}
 	}
@@ -263,6 +296,14 @@ func (s *Server) WriteFrame(f encoder.Frame) {
 		s.lastPTS = f.PTS
 	}
 	s.stats.add(time.Now(), f)
+	switch {
+	case f.Keyframe:
+		s.gop = append(s.gop[:0], f)
+	case len(s.gop) > 0 && len(s.gop) < maxGOP:
+		s.gop = append(s.gop, f)
+	default:
+		s.gop = s.gop[:0]
+	}
 	vs := make([]*viewer, 0, len(s.viewers))
 	for v := range s.viewers {
 		vs = append(vs, v)
@@ -270,15 +311,20 @@ func (s *Server) WriteFrame(f encoder.Frame) {
 	s.mu.Unlock()
 
 	for _, v := range vs {
-		if !v.started {
-			if !f.Keyframe {
-				continue
-			}
+		v.writeMu.Lock()
+		if !v.started && f.Keyframe {
 			v.started = true
 		}
-		if err := v.track.WriteSample(media.Sample{Data: f.Data, Duration: dur}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
-			log.Printf("viewer %s: kirim frame: %v", v.remote, err)
+		if v.started {
+			v.write(f, dur)
 		}
+		v.writeMu.Unlock()
+	}
+}
+
+func (v *viewer) write(f encoder.Frame, dur time.Duration) {
+	if err := v.track.WriteSample(media.Sample{Data: f.Data, Duration: dur}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+		log.Printf("viewer %s: kirim frame: %v", v.remote, err)
 	}
 }
 
@@ -291,7 +337,8 @@ func (s *Server) Viewers() int {
 
 // Close disconnects every viewer.
 func (s *Server) Close() {
-	s.closeOnce.Do(func() { close(s.done) })
+	first := false
+	s.closeOnce.Do(func() { close(s.done); first = true })
 	s.mu.Lock()
 	vs := make([]*viewer, 0, len(s.viewers))
 	for v := range s.viewers {
@@ -300,6 +347,9 @@ func (s *Server) Close() {
 	s.mu.Unlock()
 	for _, v := range vs {
 		s.removeViewer(v)
+	}
+	if first {
+		_ = s.udpMux.Close() // frees the UDP port
 	}
 }
 

@@ -187,8 +187,8 @@ document.getElementById("corner").addEventListener("pointerdown", () => {
 
 // ---- debug statistics ---------------------------------------------------
 // Hidden by default. Shows where the delay comes from:
-//   PC       frames the encoder produced, longest pause, and how far the
-//            encoder queue has fallen behind (0 ms = keeping up)
+//   PC       frames the encoder produced (fewer while the screen is still)
+//            and how far the encoder queue has fallen behind (0 = keeping up)
 //   Wi-Fi    round trip over the data channel, packet loss, bitrate
 //   Tablet   frames shown, jitter buffer, decode time, dropped frames
 
@@ -256,13 +256,15 @@ async function tickStats() {
 
   // Rough guess at the main cause, most likely first.
   let cause = "aman";
-  if (srv && srv.target && (srv.fps < srv.target * 0.8 || srv.lag > 100)) cause = "PC (encode lambat: coba -size lebih kecil atau -encoder va)";
+  // Frames only come when the screen changes, so a low PC fps on its own
+  // just means a quiet screen. The encoder queue growing is the real sign.
+  if (srv && srv.lag > 50) cause = "PC (encode lambat: coba -size lebih kecil, -fps 30, atau -encoder va)";
   else if ((rtt != null && rtt > 60) || (lossPct != null && lossPct > 1)) cause = "Wi-Fi (sinyal/ramai: coba 5 GHz atau -bitrate lebih kecil)";
   else if ((buf != null && buf > 80) || (dec != null && dec > 25) || (srv && fps != null && fps < srv.fps * 0.8)) cause = "tablet (decode/tampil lambat: coba -size lebih kecil)";
 
   statsEl.textContent =
     "Perkiraan delay  ~" + fmt(est) + " ms\n" +
-    "PC      " + fmt(srv && srv.fps) + "/" + fmt(srv && srv.target) + " fps  jeda maks " + fmt(srv && srv.gap) + " ms  antrian " + fmt(lag) + " ms\n" +
+    "PC      " + fmt(srv && srv.fps) + " fps (maks " + fmt(srv && srv.target) + ", turun saat layar diam)  antrian " + fmt(lag) + " ms\n" +
     "Wi-Fi   rtt " + fmt(rtt) + " ms  hilang " + fmt(lossPct, 1) + "%  " + fmt(kbps) + " kbps\n" +
     "Tablet  " + fmt(fps) + " fps  buffer " + fmt(buf) + " ms  decode " + fmt(dec, 1) + " ms  drop " + fmt(dropped) + "\n" +
     "Penyebab utama: " + cause;

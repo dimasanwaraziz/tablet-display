@@ -234,3 +234,84 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("pong %v, stats %v", gotPong, gotStats)
 	}
 }
+
+// TestIdleViewerGetsPicture: frames only come when the screen changes, so a
+// viewer that joins while the screen is still must get the cached frames
+// since the last keyframe right away instead of waiting for the next one.
+func TestIdleViewerGetsPicture(t *testing.T) {
+	sess := &fakeSession{w: 640, h: 360}
+	srv, err := server.New(server.Config{UDPPort: 18788, FPS: 30, Session: sess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	nal := func(typ byte) []byte { return []byte{0, 0, 0, 1, typ, 0x88, 0x84, 0x21, 0xa0} }
+	srv.WriteFrame(encoder.Frame{Data: nal(0x65), PTS: 0, Keyframe: true})
+	srv.WriteFrame(encoder.Frame{Data: nal(0x41), PTS: 33 * time.Millisecond})
+	srv.WriteFrame(encoder.Frame{Data: nal(0x41), PTS: 66 * time.Millisecond})
+	// ...and then the screen stays still: no more frames.
+
+	hs := httptest.NewServer(srv)
+	defer hs.Close()
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if _, err := pc.AddTransceiverFromKind(webrtc.RTPCodecTypeVideo, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc.CreateDataChannel("input", nil); err != nil {
+		t.Fatal(err)
+	}
+	types := make(chan byte, 8)
+	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		var h264 codecs.H264Packet
+		for {
+			pkt, _, err := tr.ReadRTP()
+			if err != nil {
+				return
+			}
+			b, err := h264.Unmarshal(pkt.Payload)
+			if err != nil || len(b) < 5 {
+				continue
+			}
+			types <- b[4]
+		}
+	})
+	offer, err := pc.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gathered := webrtc.GatheringCompletePromise(pc)
+	if err := pc.SetLocalDescription(offer); err != nil {
+		t.Fatal(err)
+	}
+	<-gathered
+	body, _ := json.Marshal(pc.LocalDescription())
+	resp, err := http.Post(hs.URL+"/api/offer", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("offer: %v", err)
+	}
+	var answer webrtc.SessionDescription
+	if err := json.NewDecoder(resp.Body).Decode(&answer); err != nil {
+		t.Fatal(err)
+	}
+	if err := pc.SetRemoteDescription(answer); err != nil {
+		t.Fatal(err)
+	}
+
+	var got []byte
+	timeout := time.After(10 * time.Second)
+	for len(got) < 3 {
+		select {
+		case b := <-types:
+			got = append(got, b)
+		case <-timeout:
+			t.Fatalf("got NAL types %x, want 65 41 41 without new frames", got)
+		}
+	}
+	if !bytes.Equal(got, []byte{0x65, 0x41, 0x41}) {
+		t.Fatalf("got NAL types %x, want 65 41 41", got)
+	}
+}
