@@ -13,6 +13,7 @@ type cursorState struct {
 	mu  sync.Mutex
 	set bool
 	cur encoder.CursorUpdate // PNG always holds the current shape
+	seq uint64               // lets the page drop positions that come late
 }
 
 // SetCursor sends the pointer's position (and its shape, when it changed)
@@ -24,9 +25,12 @@ func (s *Server) SetCursor(c encoder.CursorUpdate) {
 	}
 	shapeChanged := c.PNG != s.cursor.cur.PNG || !s.cursor.set
 	s.cursor.cur, s.cursor.set = c, true
+	s.cursor.seq++
+	seq := s.cursor.seq
 	s.cursor.mu.Unlock()
 
 	msg := s.cursorMessage(c, shapeChanged)
+	msg["s"] = seq
 	s.mu.Lock()
 	vs := make([]*viewer, 0, len(s.viewers))
 	for v := range s.viewers {
@@ -34,7 +38,11 @@ func (s *Server) SetCursor(c encoder.CursorUpdate) {
 	}
 	s.mu.Unlock()
 	for _, v := range vs {
-		v.sendJSON(msg)
+		if shapeChanged {
+			v.sendJSON(msg) // the picture must arrive
+		} else {
+			v.sendFastJSON(msg)
+		}
 	}
 }
 
@@ -42,10 +50,12 @@ func (s *Server) SetCursor(c encoder.CursorUpdate) {
 // pointer, shape included.
 func (s *Server) sendCursor(v *viewer) {
 	s.cursor.mu.Lock()
-	c, ok := s.cursor.cur, s.cursor.set
+	c, ok, seq := s.cursor.cur, s.cursor.set, s.cursor.seq
 	s.cursor.mu.Unlock()
 	if ok {
-		v.sendJSON(s.cursorMessage(c, true))
+		m := s.cursorMessage(c, true)
+		m["s"] = seq
+		v.sendJSON(m)
 	}
 }
 

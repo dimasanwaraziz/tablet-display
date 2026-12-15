@@ -76,8 +76,9 @@ type viewer struct {
 	writeMu sync.Mutex // keeps frames in order: catch-up burst, then live
 	started bool       // got a keyframe already; guarded by writeMu
 	remote  string
-	touches map[int]uint32 // browser pointerId -> touch slot
-	dc      *webrtc.DataChannel
+	touches map[int]uint32      // browser pointerId -> touch slot
+	dc      *webrtc.DataChannel // ordered and reliable: clicks, touches, cursor pictures
+	fast    *webrtc.DataChannel // unordered, no retransmits: mouse moves, cursor positions
 	mu      sync.Mutex
 	link    linkStats // network quality from RTCP reports
 }
@@ -117,7 +118,12 @@ func New(cfg Config) (*Server, error) {
 	}
 	go s.statsLoop()
 	static, _ := fs.Sub(webFS, "web")
-	s.mux.Handle("GET /", http.FileServerFS(static))
+	files := http.FileServerFS(static)
+	s.mux.Handle("GET /", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The page changes with each version; make the tablet check.
+		w.Header().Set("Cache-Control", "no-cache")
+		files.ServeHTTP(w, r)
+	}))
 	s.mux.HandleFunc("GET /api/info", s.auth(s.handleInfo))
 	s.mux.HandleFunc("POST /api/offer", s.auth(s.handleOffer))
 	return s, nil
@@ -188,13 +194,21 @@ func (s *Server) addViewer(offer webrtc.SessionDescription, remote string) (*web
 		return pkts, err
 	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
-		if dc.Label() != "input" {
+		switch dc.Label() {
+		case "input":
+			v.mu.Lock()
+			v.dc = dc
+			v.mu.Unlock()
+			dc.OnOpen(func() { s.sendCursor(v) })
+		case "fast":
+			// A late position is worse than a lost one: no waiting for
+			// retransmits or for older messages.
+			v.mu.Lock()
+			v.fast = dc
+			v.mu.Unlock()
+		default:
 			return
 		}
-		v.mu.Lock()
-		v.dc = dc
-		v.mu.Unlock()
-		dc.OnOpen(func() { s.sendCursor(v) })
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) { s.handleInput(v, msg.Data) })
 	})
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {

@@ -100,9 +100,18 @@ func (s *Server) statsLoop() {
 }
 
 // sendJSON writes a message on the viewer's data channel if it is open.
-func (v *viewer) sendJSON(m any) {
+func (v *viewer) sendJSON(m any) { v.send(m, false) }
+
+// sendFastJSON prefers the unreliable channel, for messages that a newer
+// one replaces (cursor positions).
+func (v *viewer) sendFastJSON(m any) { v.send(m, true) }
+
+func (v *viewer) send(m any, fast bool) {
 	v.mu.Lock()
 	dc := v.dc
+	if fast && v.fast != nil && v.fast.ReadyState() == webrtc.DataChannelStateOpen {
+		dc = v.fast
+	}
 	v.mu.Unlock()
 	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
 		return

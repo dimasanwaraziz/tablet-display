@@ -53,7 +53,7 @@ const video = document.getElementById("v");
 const panel = document.getElementById("panel");
 const statusEl = document.getElementById("status");
 const hintEl = document.getElementById("hint");
-let pc = null, dc = null, info = null, retryTimer = null;
+let pc = null, dc = null, fast = null, info = null, retryTimer = null;
 
 function setStatus(s) { statusEl.textContent = s; }
 function api(path) { return path + "?k=" + encodeURIComponent(key); }
@@ -79,6 +79,10 @@ async function connect() {
     pc.addTransceiver("video", { direction: "recvonly" });
     dc = pc.createDataChannel("input", { ordered: true });
     dc.onmessage = onServerMessage;
+    // Mouse moves and cursor positions: a newer one replaces an older one,
+    // so never wait for a lost packet to be sent again.
+    fast = pc.createDataChannel("fast", { ordered: false, maxRetransmits: 0 });
+    fast.onmessage = onServerMessage;
     pc.ontrack = (e) => {
       // Ask the browser to play as soon as frames arrive (Chrome).
       try { e.receiver.playoutDelayHint = 0; } catch (_) {}
@@ -126,6 +130,10 @@ function retry(msg) {
 
 function sendRaw(m) { if (dc && dc.readyState === "open") dc.send(JSON.stringify(m)); }
 function send(m) { if (info && info.input) sendRaw(m); }
+function sendFast(m) {
+  if (!info || !info.input) return;
+  if (fast && fast.readyState === "open") fast.send(JSON.stringify(m)); else sendRaw(m);
+}
 
 // Map a pointer event to 0..1 inside the picture (object-fit: contain adds bars).
 function norm(e) {
@@ -146,6 +154,7 @@ function isTouch(e) { return e.pointerType === "touch"; }
 
 const curEl = document.getElementById("cur");
 let cur = null; // last "cur" message, with x/y as 0..1 of the monitor
+let curSeq = 0, localMoveAt = -1e9;
 
 function placeCursor() {
   if (!cur || !cur.v || !curEl.naturalWidth) { curEl.style.display = "none"; return; }
@@ -162,6 +171,13 @@ function placeCursor() {
 }
 function onCursor(m) {
   if (m.png) curEl.src = "data:image/png;base64," + m.png;
+  else if (m.s && m.s < curSeq) return; // an older position that came late
+  if (m.s) curSeq = Math.max(curSeq, m.s);
+  if (cur && performance.now() - localMoveAt < 500) {
+    // The tablet's mouse is moving it: the PC's reports lag behind and
+    // would pull the cursor back. Take only its picture and hotspot.
+    delete m.x; delete m.y; delete m.v;
+  }
   cur = Object.assign(cur || {}, m);
   video.style.cursor = "none"; // our own cursor replaces the tablet's
   placeCursor();
@@ -185,8 +201,12 @@ video.addEventListener("pointermove", (e) => {
   const p = norm(e);
   if (isTouch(e)) send({ t: "tm", id: e.pointerId, x: p.x, y: p.y });
   else {
-    send({ t: "pm", x: p.x, y: p.y });
-    if (cur && info && info.input) { cur.x = p.x; cur.y = p.y; placeCursor(); }
+    sendFast({ t: "pm", x: p.x, y: p.y });
+    if (cur && info && info.input) {
+      // Draw it here at once; the PC's own report arrives a round trip later.
+      cur.x = p.x; cur.y = p.y; cur.v = true; localMoveAt = performance.now();
+      placeCursor();
+    }
   }
 });
 function up(e) {

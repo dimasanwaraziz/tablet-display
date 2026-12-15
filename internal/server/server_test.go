@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -118,16 +119,31 @@ func TestEndToEnd(t *testing.T) {
 	}
 	dcOpen := make(chan struct{})
 	dc.OnOpen(func() { close(dcOpen) })
+	unordered, maxRetransmits := false, uint16(0)
+	fast, err := pc.CreateDataChannel("fast", &webrtc.DataChannelInit{Ordered: &unordered, MaxRetransmits: &maxRetransmits})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fastOpen := make(chan struct{})
+	fast.OnOpen(func() { close(fastOpen) })
 	fromServer := make(chan map[string]any, 16)
-	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-		var m map[string]any
-		if json.Unmarshal(msg.Data, &m) == nil {
-			select {
-			case fromServer <- m:
-			default:
+	var fastMsgs atomic.Int32
+	onMsg := func(viaFast bool) func(webrtc.DataChannelMessage) {
+		return func(msg webrtc.DataChannelMessage) {
+			var m map[string]any
+			if json.Unmarshal(msg.Data, &m) == nil {
+				if viaFast {
+					fastMsgs.Add(1)
+				}
+				select {
+				case fromServer <- m:
+				default:
+				}
 			}
 		}
-	})
+	}
+	dc.OnMessage(onMsg(false))
+	fast.OnMessage(onMsg(true))
 
 	type stats struct{ frames, keyframes int }
 	got := make(chan stats, 1)
@@ -278,7 +294,13 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatalf("pong %v, stats %v", gotPong, gotStats)
 	}
 
-	// The PC's cursor: its picture comes once, then only positions.
+	// The PC's cursor: its picture comes once (reliably), then only
+	// positions (on the fast channel).
+	select {
+	case <-fastOpen:
+	case <-time.After(3 * time.Second):
+		t.Fatal("fast data channel did not open")
+	}
 	srv.SetCursor(encoder.CursorUpdate{Visible: true, X: sess.w / 2, Y: sess.h / 4, HotX: 3, HotY: 4, PNG: "aGk="})
 	srv.SetCursor(encoder.CursorUpdate{Visible: true, X: sess.w / 4, Y: sess.h / 2, HotX: 3, HotY: 4})
 	srv.SetCursor(encoder.CursorUpdate{Visible: true, X: sess.w + 5, Y: 0}) // on another monitor
@@ -296,6 +318,8 @@ func TestEndToEnd(t *testing.T) {
 	if len(curs) != 3 {
 		t.Fatalf("cursor messages = %v, want 3", curs)
 	}
+	// Two channels: put them back in the order they were sent.
+	sort.Slice(curs, func(i, j int) bool { return curs[i]["s"].(float64) < curs[j]["s"].(float64) })
 	if curs[0]["png"] != "aGk=" || curs[0]["x"] != 0.5 || curs[0]["y"] != 0.25 || curs[0]["hx"] != 3.0 || curs[0]["v"] != true {
 		t.Fatalf("first cursor = %v", curs[0])
 	}
@@ -305,6 +329,10 @@ func TestEndToEnd(t *testing.T) {
 	if curs[2]["v"] != false {
 		t.Fatalf("cursor off this monitor should be hidden: %v", curs[2])
 	}
+	if n := fastMsgs.Load(); n < 2 {
+		t.Fatalf("%d cursor positions on the fast channel, want 2", n)
+	}
+
 }
 
 // TestIdleViewerGetsPicture: frames only come when the screen changes, so a
