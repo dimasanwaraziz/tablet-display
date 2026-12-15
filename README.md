@@ -94,6 +94,9 @@ Buka URL yang muncul (atau scan QR) di tablet. Kalau bola yang bergerak dan jam 
 ```bash
 sudo ufw allow 8787/tcp
 sudo ufw allow 8787/udp
+# atau sekaligus semua port cadangan:
+# sudo ufw allow 8787:8796/tcp
+# sudo ufw allow 8787:8796/udp
 ```
 
 ### Opsi
@@ -109,6 +112,7 @@ sudo ufw allow 8787/udp
 | `-input` | `true` | terima sentuhan/mouse dari tablet; `-input=false` untuk tampilan saja |
 | `-cursor` | `true` | gambar kursor di video |
 | `-port` | `8787` | port TCP + UDP |
+| `-port-tries` | `10` | kalau port dipakai, coba port berikutnya (8787, 8788, ... 8796). `1` = jangan pindah |
 | `-token` | acak | token di URL (`?k=...`); acak tiap kali jalan kecuali diisi |
 | `-no-token` | `false` | matikan token (siapa pun di jaringan bisa melihat dan mengontrol) |
 | `-max-viewers` | `2` | jumlah browser maksimal |
@@ -157,6 +161,7 @@ Urutan uji yang disarankan di komputermu:
 | `RecordVirtual: ...` error | GNOME terlalu lama, atau Mutter versimu menolak properti. Kirim pesan error lengkapnya. |
 | Tablet tidak bisa membuka halaman | Cek IP (pakai IP lain yang tercetak), firewall (`8787/tcp`), atau Wi-Fi kantor memblokir antar-perangkat (client isolation). Coba hotspot HP untuk membandingkan. |
 | Halaman terbuka, video tidak muncul / "Koneksi putus" | UDP 8787 diblokir firewall. Buka `8787/udp`. |
+| Log bilang "port 8787 sudah dipakai, pindah ke port 8788" | Normal: ada program lain di 8787, jadi dipakai port kosong berikutnya. URL dan QR sudah memakai port baru. Buka port itu di firewall, atau pilih sendiri dengan `-port`. |
 | Video muncul tapi hanya update saat klik (Ubuntu 26.04) | Dilaporkan di GNOME terbaru: virtual monitor tidak update saat kursor bergerak. Workaround: tambahkan `export MUTTER_DEBUG_DISABLE_HW_CURSORS=1` ke `~/.profile`, lalu logout/login. |
 | Gambar buram | Pakai `-size` sesuai saran halaman, naikkan `-bitrate`. |
 | Patah-patah / CPU tinggi | Turunkan `-size`/`-fps`, atau `-encoder va` kalau ada GPU Intel/AMD. |

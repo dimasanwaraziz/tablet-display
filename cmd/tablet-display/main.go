@@ -42,6 +42,7 @@ var version = "dev"
 func main() {
 	var (
 		port      = flag.Int("port", 8787, "port HTTP (TCP) dan WebRTC (UDP); buka keduanya di firewall")
+		portTries = flag.Int("port-tries", 10, "kalau port dipakai, coba port berikutnya sampai sekian kali (1 = jangan pindah)")
 		size      = flag.String("size", "1920x1080", "ukuran monitor virtual, LEBARxTINGGI (halaman tablet menyarankan ukuran idealnya)")
 		fps       = flag.Int("fps", 30, "frame per detik")
 		bitrate   = flag.Int("bitrate", 8000, "bitrate video dalam kbps")
@@ -116,17 +117,14 @@ func main() {
 		log.Print("monitor virtual dilepas")
 	}()
 
-	srv, err := server.New(server.Config{Token: key, UDPPort: *port, MaxViewers: *maxView, FPS: *fps, Session: sess})
+	srv, ln, usedPort, err := listen(*port, *portTries, server.Config{Token: key, MaxViewers: *maxView, FPS: *fps, Session: sess})
 	if err != nil {
 		log.Print(err)
 		return
 	}
 	defer srv.Close()
-
-	ln, err := net.Listen("tcp4", fmt.Sprintf(":%d", *port))
-	if err != nil {
-		log.Printf("tidak bisa membuka TCP port %d: %v", *port, err)
-		return
+	if usedPort != *port {
+		log.Printf("port %d sudah dipakai, pindah ke port %d (buka port ini di firewall kalau perlu)", *port, usedPort)
 	}
 	httpSrv := &http.Server{Handler: srv, ReadHeaderTimeout: 10 * time.Second}
 	go func() {
@@ -141,7 +139,7 @@ func main() {
 	encDone := make(chan error, 1)
 	go func() { encDone <- runEncoder(ctx, encCfg, srv) }()
 
-	printURLs(*port, key, *showQR)
+	printURLs(usedPort, key, *showQR)
 	if b.Name() == "gnome" {
 		log.Print("atur posisi monitor baru di Settings > Displays (kiri/kanan dari layar utama)")
 	}
@@ -155,6 +153,32 @@ func main() {
 	case err := <-encDone:
 		log.Printf("encoder berhenti: %v", err)
 	}
+}
+
+// listen opens the TCP listener and the WebRTC UDP port on the same number,
+// starting at port. If either is taken it moves on to the next port, up to
+// tries ports in total.
+func listen(port, tries int, cfg server.Config) (*server.Server, net.Listener, int, error) {
+	if tries < 1 {
+		tries = 1
+	}
+	var errs []error
+	for p := port; p < port+tries && p <= 65535; p++ {
+		ln, err := net.Listen("tcp4", fmt.Sprintf(":%d", p))
+		if err != nil {
+			errs = append(errs, fmt.Errorf("TCP %d: %w", p, err))
+			continue
+		}
+		cfg.UDPPort = p
+		srv, err := server.New(cfg)
+		if err != nil {
+			ln.Close()
+			errs = append(errs, fmt.Errorf("UDP %d: %w", p, err))
+			continue
+		}
+		return srv, ln, p, nil
+	}
+	return nil, nil, 0, fmt.Errorf("tidak ada port kosong di %d-%d, pakai -port lain:\n%w", port, port+tries-1, errors.Join(errs...))
 }
 
 // runEncoder keeps the GStreamer pipeline running, restarting it after a
