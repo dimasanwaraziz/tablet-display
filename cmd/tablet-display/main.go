@@ -17,6 +17,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -239,7 +240,7 @@ func printURLs(port int, key string, qr bool) {
 	addrs := netutil.LANAddrs()
 	q := ""
 	if key != "" {
-		q = "/?k=" + key
+		q = "/?k=" + url.QueryEscape(key)
 	}
 	if len(addrs) == 0 {
 		log.Printf("tidak menemukan IP LAN; coba buka http://<IP-komputer>:%d%s", port, q)
