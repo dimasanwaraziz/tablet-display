@@ -18,6 +18,7 @@ import (
 //	{"t":"td","id":7,"x":..,"y":..}     touch down (id = browser pointerId)
 //	{"t":"tm","id":7,"x":..,"y":..}     touch move
 //	{"t":"tu","id":7}                   touch up / cancel
+//	{"t":"ping","c":123.4}              answered at once with {"t":"pong","c":123.4}
 type inputMsg struct {
 	T  string  `json:"t"`
 	X  float64 `json:"x"`
@@ -26,6 +27,7 @@ type inputMsg struct {
 	ID int     `json:"id"`
 	DX int     `json:"dx"`
 	DY int     `json:"dy"`
+	C  float64 `json:"c"`
 }
 
 func clamp01(f float64) float64 {
@@ -39,12 +41,16 @@ func clamp01(f float64) float64 {
 }
 
 func (s *Server) handleInput(v *viewer, data []byte) {
-	in := s.cfg.Session.Input()
-	if in == nil {
-		return
-	}
 	var m inputMsg
 	if err := json.Unmarshal(data, &m); err != nil {
+		return
+	}
+	if m.T == "ping" {
+		v.sendJSON(map[string]any{"t": "pong", "c": m.C})
+		return
+	}
+	in := s.cfg.Session.Input()
+	if in == nil {
 		return
 	}
 	w, h := s.cfg.Session.Size()

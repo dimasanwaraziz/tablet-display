@@ -20,17 +20,24 @@
   #status { margin: .4em 0 .8em; }
   #hint { color: #999; font-size: 13px; }
   #corner { position: fixed; right: 0; top: 0; width: 44px; height: 44px; z-index: 2; }
+  #stats { position: fixed; left: 8px; top: 8px; z-index: 1; padding: 6px 9px; border-radius: 8px;
+    background: rgba(0,0,0,.7); color: #eee; pointer-events: none; white-space: pre;
+    font: 12px/1.45 ui-monospace, Menlo, Consolas, monospace; }
+  #stats.hidden { display: none; }
 </style>
 </head>
 <body>
 <video id="v" autoplay muted playsinline disablepictureinpicture></video>
 <!-- Tap the top-right corner three times to bring the panel back. -->
 <div id="corner"></div>
+<!-- Debug numbers, hidden unless turned on from the panel. -->
+<div id="stats" class="hidden"></div>
 <div id="panel">
   <div id="status">Menyambungkan…</div>
   <div>
     <button id="go">Layar penuh</button>
     <button id="hide" class="secondary">Tutup panel</button>
+    <button id="statsBtn" class="secondary">Statistik</button>
   </div>
   <div id="hint"></div>
 </div>
@@ -67,6 +74,7 @@ async function connect() {
     pc = new RTCPeerConnection({ iceServers: [] }); // same Wi-Fi: no STUN needed
     pc.addTransceiver("video", { direction: "recvonly" });
     dc = pc.createDataChannel("input", { ordered: true });
+    dc.onmessage = onServerMessage;
     pc.ontrack = (e) => {
       // Ask the browser to play as soon as frames arrive (Chrome).
       try { e.receiver.playoutDelayHint = 0; } catch (_) {}
@@ -112,7 +120,8 @@ function retry(msg) {
 
 // ---- input --------------------------------------------------------------
 
-function send(m) { if (dc && dc.readyState === "open" && info && info.input) dc.send(JSON.stringify(m)); }
+function sendRaw(m) { if (dc && dc.readyState === "open") dc.send(JSON.stringify(m)); }
+function send(m) { if (info && info.input) sendRaw(m); }
 
 // Map a pointer event to 0..1 inside the picture (object-fit: contain adds bars).
 function norm(e) {
@@ -176,6 +185,90 @@ document.getElementById("corner").addEventListener("pointerdown", () => {
   if (taps.length >= 3) { panel.classList.remove("hidden"); taps = []; }
 });
 
+// ---- debug statistics ---------------------------------------------------
+// Hidden by default. Shows where the delay comes from:
+//   PC       frames the encoder produced, longest pause, and how far the
+//            encoder queue has fallen behind (0 ms = keeping up)
+//   Wi-Fi    round trip over the data channel, packet loss, bitrate
+//   Tablet   frames shown, jitter buffer, decode time, dropped frames
+
+const statsEl = document.getElementById("stats");
+const statsBtn = document.getElementById("statsBtn");
+let statsOn = localStorage.getItem("td-stats") === "1";
+let srv = null, rtt = null, prev = null, statsTimer = null;
+
+function onServerMessage(e) {
+  let m;
+  try { m = JSON.parse(e.data); } catch (_) { return; }
+  if (m.t === "pong") rtt = performance.now() - m.c;
+  else if (m.t === "stats") srv = m;
+}
+
+function setStatsOn(on) {
+  statsOn = on;
+  localStorage.setItem("td-stats", on ? "1" : "0");
+  statsBtn.textContent = on ? "Sembunyikan statistik" : "Statistik";
+  statsEl.classList.toggle("hidden", !on);
+  clearInterval(statsTimer);
+  prev = null;
+  if (on) { statsTimer = setInterval(tickStats, 1000); tickStats(); }
+}
+statsBtn.onclick = () => setStatsOn(!statsOn);
+
+const fmt = (x, d = 0) => (x == null || !isFinite(x)) ? "-" : x.toFixed(d);
+
+async function tickStats() {
+  sendRaw({ t: "ping", c: performance.now() });
+  if (!pc) return;
+  let inb = null;
+  try {
+    (await pc.getStats()).forEach((r) => {
+      if (r.type === "inbound-rtp" && (r.kind === "video" || r.mediaType === "video")) inb = r;
+    });
+  } catch (_) {}
+  const now = performance.now();
+  let fps = null, buf = null, dec = null, lossPct = null, kbps = null, dropped = null;
+  if (inb) {
+    if (prev) {
+      const dt = (now - prev.at) / 1000;
+      const dFrames = (inb.framesDecoded || 0) - prev.framesDecoded;
+      const dEmit = (inb.jitterBufferEmittedCount || 0) - prev.emitted;
+      const dRecv = (inb.packetsReceived || 0) - prev.recv;
+      const dLost = (inb.packetsLost || 0) - prev.lost;
+      fps = inb.framesPerSecond != null ? inb.framesPerSecond : dFrames / dt;
+      if (dEmit > 0) buf = ((inb.jitterBufferDelay || 0) - prev.jbDelay) / dEmit * 1000;
+      if (dFrames > 0 && inb.totalDecodeTime != null) dec = (inb.totalDecodeTime - prev.decTime) / dFrames * 1000;
+      if (dRecv + dLost > 0) lossPct = Math.max(0, dLost) / (dRecv + Math.max(0, dLost)) * 100;
+      kbps = ((inb.bytesReceived || 0) - prev.bytes) * 8 / 1000 / dt;
+    }
+    dropped = inb.framesDropped;
+    prev = {
+      at: now, framesDecoded: inb.framesDecoded || 0, emitted: inb.jitterBufferEmittedCount || 0,
+      jbDelay: inb.jitterBufferDelay || 0, decTime: inb.totalDecodeTime || 0,
+      recv: inb.packetsReceived || 0, lost: inb.packetsLost || 0, bytes: inb.bytesReceived || 0,
+    };
+  }
+
+  const lag = srv ? srv.lag : null;
+  const frame = srv && srv.target ? 1000 / srv.target : 0;
+  const parts = [lag, rtt != null ? rtt / 2 : null, buf, dec];
+  const est = parts.every((x) => x == null) ? null : parts.reduce((a, x) => a + (x || 0), frame);
+
+  // Rough guess at the main cause, most likely first.
+  let cause = "aman";
+  if (srv && srv.target && (srv.fps < srv.target * 0.8 || srv.lag > 100)) cause = "PC (encode lambat: coba -size lebih kecil atau -encoder va)";
+  else if ((rtt != null && rtt > 60) || (lossPct != null && lossPct > 1)) cause = "Wi-Fi (sinyal/ramai: coba 5 GHz atau -bitrate lebih kecil)";
+  else if ((buf != null && buf > 80) || (dec != null && dec > 25) || (srv && fps != null && fps < srv.fps * 0.8)) cause = "tablet (decode/tampil lambat: coba -size lebih kecil)";
+
+  statsEl.textContent =
+    "Perkiraan delay  ~" + fmt(est) + " ms\n" +
+    "PC      " + fmt(srv && srv.fps) + "/" + fmt(srv && srv.target) + " fps  jeda maks " + fmt(srv && srv.gap) + " ms  antrian " + fmt(lag) + " ms\n" +
+    "Wi-Fi   rtt " + fmt(rtt) + " ms  hilang " + fmt(lossPct, 1) + "%  " + fmt(kbps) + " kbps\n" +
+    "Tablet  " + fmt(fps) + " fps  buffer " + fmt(buf) + " ms  decode " + fmt(dec, 1) + " ms  drop " + fmt(dropped) + "\n" +
+    "Penyebab utama: " + cause;
+}
+
+setStatsOn(statsOn);
 connect();
 </script>
 </body>

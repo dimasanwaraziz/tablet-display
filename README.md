@@ -118,6 +118,22 @@ sudo ufw allow 8787/udp
 | `-max-viewers` | `2` | jumlah browser maksimal |
 | `-backend` | `auto` | `gnome` atau `test` |
 
+## Delay, fps, dan resolusi
+
+- **Resolusi:** `-size LEBARxTINGGI`, misalnya `-size 1280x800`. Halaman di tablet menampilkan ukuran yang pas untuk layarnya. Skala diatur di Settings > Displays.
+- **FPS:** `-fps 60` (default 30, maksimal 120). Lebih mulus, tapi PC meng-encode dua kali lebih banyak.
+- **Delay:** lewat Wi-Fi tidak bisa nol. Yang paling membantu: `-size` sesuai tablet, `-encoder va` (encode di GPU Intel/AMD), `-bitrate` lebih kecil, dan Wi-Fi 5 GHz.
+
+**Statistik (untuk debug).** Buka panel (ketuk pojok kanan atas 3x), tekan **Statistik**. Angka muncul di pojok kiri atas; tekan **Sembunyikan statistik** untuk menutupnya. Pilihan ini diingat oleh browser tablet.
+
+| Baris | Artinya |
+|---|---|
+| Perkiraan delay | antrian PC + setengah rtt + buffer + decode + 1 frame. Perkiraan, tanpa waktu tangkap layar dan tampil di layar tablet. |
+| PC | fps yang keluar dari encoder dibanding target, jeda terlama antar-frame, dan antrian (berapa ms encoder tertinggal; 0 = sanggup). |
+| Wi-Fi | rtt lewat data channel, paket hilang, bitrate yang diterima. |
+| Tablet | fps yang di-decode, jitter buffer, waktu decode per frame, frame yang dibuang. |
+| Penyebab utama | tebakan kasar dari angka di atas, dengan saran. |
+
 ## Keamanan
 
 - URL berisi token acak. Tanpa token yang benar, halaman tetap terbuka tapi video dan input ditolak.

@@ -102,6 +102,16 @@ func TestEndToEnd(t *testing.T) {
 	}
 	dcOpen := make(chan struct{})
 	dc.OnOpen(func() { close(dcOpen) })
+	fromServer := make(chan map[string]any, 16)
+	dc.OnMessage(func(msg webrtc.DataChannelMessage) {
+		var m map[string]any
+		if json.Unmarshal(msg.Data, &m) == nil {
+			select {
+			case fromServer <- m:
+			default:
+			}
+		}
+	})
 
 	type stats struct{ frames, keyframes int }
 	got := make(chan stats, 1)
@@ -193,5 +203,34 @@ func TestEndToEnd(t *testing.T) {
 	}
 	if n := srv.Viewers(); n != 1 {
 		t.Fatalf("viewers = %d, want 1", n)
+	}
+
+	// Debug numbers: a ping is answered, and encoder stats arrive every second.
+	if err := dc.SendText(`{"t":"ping","c":42.5}`); err != nil {
+		t.Fatal(err)
+	}
+	var gotPong, gotStats bool
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) && !(gotPong && gotStats) {
+		select {
+		case m := <-fromServer:
+			switch m["t"] {
+			case "pong":
+				if m["c"] != 42.5 {
+					t.Fatalf("pong = %v, want c 42.5", m)
+				}
+				gotPong = true
+			case "stats":
+				if fps, _ := m["fps"].(float64); fps <= 0 {
+					t.Fatalf("stats with no frames: %v", m)
+				}
+				t.Logf("stats: %v", m)
+				gotStats = true
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !gotPong || !gotStats {
+		t.Fatalf("pong %v, stats %v", gotPong, gotStats)
 	}
 }

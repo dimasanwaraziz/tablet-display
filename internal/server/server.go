@@ -56,6 +56,10 @@ type Server struct {
 	mu      sync.Mutex
 	viewers map[*viewer]struct{}
 	lastPTS time.Duration
+	stats   encStats
+
+	done      chan struct{}
+	closeOnce sync.Once
 }
 
 type viewer struct {
@@ -64,6 +68,7 @@ type viewer struct {
 	started bool // got a keyframe already
 	remote  string
 	touches map[int]uint32 // browser pointerId -> touch slot
+	dc      *webrtc.DataChannel
 	mu      sync.Mutex
 }
 
@@ -97,7 +102,9 @@ func New(cfg Config) (*Server, error) {
 		mux:     http.NewServeMux(),
 		touch:   newSlotAllocator(),
 		viewers: map[*viewer]struct{}{},
+		done:    make(chan struct{}),
 	}
+	go s.statsLoop()
 	static, _ := fs.Sub(webFS, "web")
 	s.mux.Handle("GET /", http.FileServerFS(static))
 	s.mux.HandleFunc("GET /api/info", s.auth(s.handleInfo))
@@ -177,6 +184,9 @@ func (s *Server) addViewer(offer webrtc.SessionDescription, remote string) (*web
 		if dc.Label() != "input" {
 			return
 		}
+		v.mu.Lock()
+		v.dc = dc
+		v.mu.Unlock()
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) { s.handleInput(v, msg.Data) })
 	})
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {
@@ -252,6 +262,7 @@ func (s *Server) WriteFrame(f encoder.Frame) {
 	if f.PTS >= 0 {
 		s.lastPTS = f.PTS
 	}
+	s.stats.add(time.Now(), f)
 	vs := make([]*viewer, 0, len(s.viewers))
 	for v := range s.viewers {
 		vs = append(vs, v)
@@ -280,6 +291,7 @@ func (s *Server) Viewers() int {
 
 // Close disconnects every viewer.
 func (s *Server) Close() {
+	s.closeOnce.Do(func() { close(s.done) })
 	s.mu.Lock()
 	vs := make([]*viewer, 0, len(s.viewers))
 	for v := range s.viewers {
