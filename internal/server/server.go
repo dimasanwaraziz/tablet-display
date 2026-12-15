@@ -59,6 +59,7 @@ type Server struct {
 	lastPTS time.Duration
 	stats   encStats
 	rate    rateControl
+	cursor  cursorState
 	// gop holds every frame since the last keyframe. Frames only come when
 	// the screen changes, so the next keyframe can be far away; a new
 	// viewer gets this burst at once and shows the current picture.
@@ -193,6 +194,7 @@ func (s *Server) addViewer(offer webrtc.SessionDescription, remote string) (*web
 		v.mu.Lock()
 		v.dc = dc
 		v.mu.Unlock()
+		dc.OnOpen(func() { s.sendCursor(v) })
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) { s.handleInput(v, msg.Data) })
 	})
 	pc.OnConnectionStateChange(func(st webrtc.PeerConnectionState) {

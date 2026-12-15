@@ -277,6 +277,34 @@ func TestEndToEnd(t *testing.T) {
 	if !gotPong || !gotStats {
 		t.Fatalf("pong %v, stats %v", gotPong, gotStats)
 	}
+
+	// The PC's cursor: its picture comes once, then only positions.
+	srv.SetCursor(encoder.CursorUpdate{Visible: true, X: sess.w / 2, Y: sess.h / 4, HotX: 3, HotY: 4, PNG: "aGk="})
+	srv.SetCursor(encoder.CursorUpdate{Visible: true, X: sess.w / 4, Y: sess.h / 2, HotX: 3, HotY: 4})
+	srv.SetCursor(encoder.CursorUpdate{Visible: true, X: sess.w + 5, Y: 0}) // on another monitor
+	var curs []map[string]any
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && len(curs) < 3 {
+		select {
+		case m := <-fromServer:
+			if m["t"] == "cur" {
+				curs = append(curs, m)
+			}
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if len(curs) != 3 {
+		t.Fatalf("cursor messages = %v, want 3", curs)
+	}
+	if curs[0]["png"] != "aGk=" || curs[0]["x"] != 0.5 || curs[0]["y"] != 0.25 || curs[0]["hx"] != 3.0 || curs[0]["v"] != true {
+		t.Fatalf("first cursor = %v", curs[0])
+	}
+	if _, ok := curs[1]["png"]; ok || curs[1]["x"] != 0.25 || curs[1]["y"] != 0.5 {
+		t.Fatalf("second cursor = %v (picture should not repeat)", curs[1])
+	}
+	if curs[2]["v"] != false {
+		t.Fatalf("cursor off this monitor should be hidden: %v", curs[2])
+	}
 }
 
 // TestIdleViewerGetsPicture: frames only come when the screen changes, so a

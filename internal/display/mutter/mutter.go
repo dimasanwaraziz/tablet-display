@@ -152,8 +152,11 @@ func (b *Backend) Open(ctx context.Context, opts display.Options) (display.Sessi
 	}
 
 	cursor := uint32(0) // hidden
-	if opts.Cursor == display.CursorEmbedded {
+	switch opts.Cursor {
+	case display.CursorEmbedded:
 		cursor = 1
+	case display.CursorMetadata:
+		cursor = 2
 	}
 	recProps := map[string]dbus.Variant{
 		"cursor-mode": dbus.MakeVariant(cursor),
@@ -238,6 +241,9 @@ func (s *session) GStreamerSource() string {
 	// a second while idle, which keeps the stream and the stats alive.
 	return fmt.Sprintf("pipewiresrc path=%d do-timestamp=true always-copy=true keepalive-time=1000", s.node)
 }
+
+// PipeWireNode is the stream's node, for reading it without GStreamer.
+func (s *session) PipeWireNode() uint32 { return s.node }
 
 func (s *session) Size() (int, int) { return s.w, s.h }
 

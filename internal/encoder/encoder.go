@@ -12,6 +12,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -43,6 +44,21 @@ type Config struct {
 	// GOP is the keyframe interval in frames. A new viewer has to wait for
 	// the next keyframe before the picture shows.
 	GOP int
+	// PipeWireNode, if set, is read by the encoder's own PipeWire consumer
+	// instead of Source, which also reports the cursor (see OnCursor).
+	PipeWireNode uint32
+}
+
+// CursorUpdate is the PC's pointer on the virtual monitor, sent to the
+// tablet so it can draw the cursor itself.
+type CursorUpdate struct {
+	Visible bool `json:"v"`
+	X       int  `json:"x"`
+	Y       int  `json:"y"`
+	HotX    int  `json:"hx"`
+	HotY    int  `json:"hy"`
+	// PNG is a base64 PNG of the cursor, set only when its shape changed.
+	PNG string `json:"png,omitempty"`
 }
 
 // Presets maps encoder names to gst-launch fragments. %[1]d = bitrate kbps,
@@ -83,8 +99,13 @@ func (c Config) Pipeline() (string, error) {
 	//    encoder falls behind.
 	// 3. constrained-baseline H.264 is what every browser can decode.
 	// 4. gdppay frames each access unit for us (see package doc).
+	source := c.Source
+	if c.PipeWireNode != 0 {
+		// Frames come from our own PipeWire consumer (pipewire_linux.go).
+		source = fmt.Sprintf(`appsrc name=src is-live=true do-timestamp=true format=time caps="video/x-raw,format=BGRx,width=%d,height=%d,framerate=0/1"`, c.Width, c.Height)
+	}
 	parts := []string{
-		c.Source,
+		source,
 		fmt.Sprintf("video/x-raw,width=%d,height=%d,max-framerate=%d/1", c.Width, c.Height, c.FPS),
 	}
 	parts = append(parts, c.convert()...)
@@ -124,6 +145,9 @@ func (c Config) convert() []string {
 func (c Config) Elements() ([]string, error) {
 	p, err := Config{Width: c.Width, Height: c.Height, FPS: c.FPS, BitrateKbps: c.BitrateKbps,
 		Encoder: c.Encoder, Custom: c.Custom, GOP: c.GOP, Source: "SOURCE"}.Pipeline()
+	if err == nil && c.PipeWireNode != 0 {
+		p = "SOURCE ! appsrc " + p // appsrc comes from gst-plugins-base
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -154,6 +178,10 @@ type Encoder struct {
 	ctl     io.Writer // control pipe of the running child; nil if none
 	kbps    int       // current bitrate limit
 	noChild bool      // GStreamer library missing: use gst-launch-1.0
+
+	// OnCursor, if set before Run, gets the PC's pointer when the encoder
+	// reads PipeWire itself (Config.PipeWireNode).
+	OnCursor func(CursorUpdate)
 }
 
 // New returns an encoder for cfg; call Run to start it.
@@ -213,10 +241,13 @@ func (e *Encoder) Run(ctx context.Context, onFrame func(Frame)) error {
 	e.mu.Lock()
 	useChild := !e.noChild
 	e.mu.Unlock()
-	if useChild {
+	if useChild || e.cfg.PipeWireNode != 0 {
 		err, fallback := e.runChild(ctx, pipeline, onFrame)
 		if !fallback {
 			return err
+		}
+		if e.cfg.PipeWireNode != 0 {
+			return fmt.Errorf("%w (jalankan dengan -cursor-local=false untuk kursor di video)", err)
 		}
 		log.Printf("encoder: %v; pakai gst-launch-1.0 (bitrate otomatis tidak aktif)", err)
 		e.mu.Lock()
@@ -237,6 +268,18 @@ func (e *Encoder) runChild(ctx context.Context, pipeline string, onFrame func(Fr
 	log.Printf("encoder: %s", pipeline)
 	cmd := exec.CommandContext(ctx, exe, pipeline)
 	cmd.Env = append(os.Environ(), childEnv+"=1")
+	if n := e.cfg.PipeWireNode; n != 0 {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("%s=%d:%d:%d:%d", childPipeWireEnv, n, e.cfg.Width, e.cfg.Height, e.cfg.FPS))
+		// The child writes cursor updates, one JSON object per line, to fd 3.
+		cr, cw, err := os.Pipe()
+		if err != nil {
+			return err, false
+		}
+		defer cr.Close()
+		cmd.ExtraFiles = []*os.File{cw}
+		defer cw.Close()
+		go readCursorUpdates(cr, e.OnCursor)
+	}
 	cmd.WaitDelay = 3 * time.Second
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -250,6 +293,9 @@ func (e *Encoder) runChild(ctx context.Context, pipeline string, onFrame func(Fr
 	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
 		return err, true
+	}
+	for _, f := range cmd.ExtraFiles {
+		f.Close() // the child has its own copy
 	}
 	e.mu.Lock()
 	e.ctl = stdin
@@ -272,6 +318,17 @@ func (e *Encoder) runChild(ctx context.Context, pipeline string, onFrame func(Fr
 		return fmt.Errorf("library GStreamer tidak bisa dimuat (%s)", strings.TrimSpace(stderr.String())), true
 	}
 	return withStderr(waitErr, readErr, stderr), false
+}
+
+func readCursorUpdates(r io.Reader, on func(CursorUpdate)) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64<<10), 4<<20)
+	for sc.Scan() {
+		var u CursorUpdate
+		if json.Unmarshal(sc.Bytes(), &u) == nil && on != nil {
+			on(u)
+		}
+	}
 }
 
 // runLaunch runs the pipeline with gst-launch-1.0; nothing can be changed

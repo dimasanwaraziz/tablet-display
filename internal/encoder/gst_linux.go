@@ -19,8 +19,9 @@ import (
 // keyframe, and wait for errors.
 
 var (
-	gstOnce sync.Once
-	gstErr  error
+	gstOnce     sync.Once
+	gstInitOnce sync.Once
+	gstErr      error
 
 	gstInit                 func(argc, argv uintptr)
 	gstParseLaunch          func(desc string, err *unsafe.Pointer) uintptr
@@ -113,7 +114,6 @@ func loadGst() error {
 		purego.RegisterLibFunc(&gObjectSetProperty, gobject, "g_object_set_property")
 		purego.RegisterLibFunc(&gErrorFree, glib, "g_error_free")
 		purego.RegisterLibFunc(&gFree, glib, "g_free")
-		gstInit(0, 0)
 	})
 	return gstErr
 }
@@ -130,6 +130,7 @@ func startGst(desc string) (*gstPipeline, error) {
 	if err := loadGst(); err != nil {
 		return nil, err
 	}
+	gstInitOnce.Do(func() { gstInit(0, 0) }) // only in the encoder process
 	var gerr unsafe.Pointer
 	pipe := gstParseLaunch(desc, &gerr)
 	if gerr != nil {
@@ -177,6 +178,17 @@ func (p *gstPipeline) wait() error {
 		gFree(debug)
 	}
 	return errors.New(text)
+}
+
+// element returns the pipeline's element with that name (a new reference),
+// or 0.
+func (p *gstPipeline) element(name string) uintptr {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pipe == 0 {
+		return 0
+	}
+	return gstBinGetByName(p.pipe, name)
 }
 
 // setUint sets an unsigned integer property on the encoder element.

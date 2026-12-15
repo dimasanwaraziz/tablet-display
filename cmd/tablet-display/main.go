@@ -55,7 +55,8 @@ func main() {
 		gop       = flag.Int("gop", 0, "jarak keyframe dalam frame (0 = sama dengan -fps, artinya tiap 1 detik)")
 		backend   = flag.String("backend", "auto", "backend layar: auto, "+strings.Join(display.Names(), ", "))
 		input     = flag.Bool("input", true, "terima sentuhan/mouse dari tablet")
-		cursor    = flag.Bool("cursor", true, "gambar kursor mouse di video")
+		cursor    = flag.Bool("cursor", true, "tampilkan kursor mouse di tablet")
+		curLocal  = flag.Bool("cursor-local", true, "gambar kursor langsung di tablet (bentuknya ikut berubah, geraknya tanpa menunggu video); false = kursor ikut di video")
 		token     = flag.String("token", "", "token akses di URL (?k=...); kosong = acak tiap kali jalan")
 		noToken   = flag.Bool("no-token", false, "tanpa token: siapa pun di jaringan bisa melihat layar (tidak disarankan)")
 		maxView   = flag.Int("max-viewers", 2, "jumlah browser maksimal yang boleh tersambung")
@@ -92,8 +93,17 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	if *cursor && *curLocal && b.Name() == "gnome" {
+		// The tablet draws the cursor from PipeWire's cursor metadata,
+		// which needs the encoder to read PipeWire itself.
+		if err := encoder.LocalCursorSupported(); err != nil {
+			log.Printf("kursor digambar di video saja (%v)", err)
+		} else {
+			opts.Cursor = display.CursorMetadata
+		}
+	}
 	encCfg := encoder.Config{Width: w, Height: h, FPS: *fps, BitrateKbps: *bitrate, Encoder: *enc, Custom: *encCustom, GOP: *gop}
-	if err := preflight(b.Name(), encCfg); err != nil {
+	if err := preflight(b.Name(), encCfg, opts.Cursor == display.CursorMetadata); err != nil {
 		log.Fatal(err)
 	}
 
@@ -140,6 +150,9 @@ func main() {
 	defer httpSrv.Close()
 
 	encCfg.Source = sess.GStreamerSource()
+	if pw, ok := sess.(display.PipeWireSession); ok && opts.Cursor == display.CursorMetadata {
+		encCfg.PipeWireNode = pw.PipeWireNode()
+	}
 	encDone := make(chan error, 1)
 	go func() { encDone <- runEncoder(ctx, encCfg, srv) }()
 
@@ -190,6 +203,7 @@ func listen(port, tries int, cfg server.Config) (*server.Server, net.Listener, i
 // means a missing plugin or a broken pipeline rather than a hiccup.
 func runEncoder(ctx context.Context, cfg encoder.Config, srv *server.Server) error {
 	enc := encoder.New(cfg)
+	enc.OnCursor = srv.SetCursor
 	srv.SetEncoder(enc)
 	quickFails := 0
 	for {
@@ -274,7 +288,7 @@ func printURLs(port int, key string, qr bool) {
 
 // preflight checks that gst-launch-1.0 and every element the pipeline needs
 // exist, and says which package to install if not.
-func preflight(backend string, cfg encoder.Config) error {
+func preflight(backend string, cfg encoder.Config, localCursor bool) error {
 	if _, err := exec.LookPath("gst-launch-1.0"); err != nil {
 		return errors.New("gst-launch-1.0 tidak ditemukan.\n  Ubuntu/Debian: sudo apt install gstreamer1.0-tools\n  Fedora: sudo dnf install gstreamer1-tools")
 	}
@@ -287,7 +301,11 @@ func preflight(backend string, cfg encoder.Config) error {
 	}
 	switch backend {
 	case "gnome":
-		need = append(need, "pipewiresrc")
+		if localCursor {
+			need = append(need, "appsrc") // video comes from our own PipeWire reader
+		} else {
+			need = append(need, "pipewiresrc")
+		}
 	case "test":
 		need = append(need, "videotestsrc", "timeoverlay")
 	}
@@ -316,6 +334,7 @@ var packageHints = map[string]string{
 	"videorate":    "Ubuntu: gstreamer1.0-plugins-base | Fedora: gstreamer1-plugins-base",
 	"videotestsrc": "Ubuntu: gstreamer1.0-plugins-base | Fedora: gstreamer1-plugins-base",
 	"timeoverlay":  "Ubuntu: gstreamer1.0-plugins-base | Fedora: gstreamer1-plugins-base",
+	"appsrc":       "Ubuntu: gstreamer1.0-plugins-base | Fedora: gstreamer1-plugins-base",
 	"fdsink":       "Ubuntu: gstreamer1.0-tools / libgstreamer1.0-0 | Fedora: gstreamer1",
 	"h264parse":    "Ubuntu: gstreamer1.0-plugins-bad | Fedora: gstreamer1-plugins-bad-free",
 	"gdppay":       "Ubuntu: gstreamer1.0-plugins-bad | Fedora: gstreamer1-plugins-bad-free",

@@ -110,7 +110,8 @@ sudo ufw allow 8787/udp
 | `-encoder-pipeline` | | elemen GStreamer sendiri, mis. `"nvh264enc bitrate=8000"` (lanjutan) |
 | `-gop` | = fps | jarak keyframe; viewer baru menunggu sampai keyframe berikutnya |
 | `-input` | `true` | terima sentuhan/mouse dari tablet; `-input=false` untuk tampilan saja |
-| `-cursor` | `true` | gambar kursor di video |
+| `-cursor` | `true` | tampilkan kursor mouse PC di tablet |
+| `-cursor-local` | `true` | kursor digambar langsung oleh halaman tablet (bentuknya ikut berubah, geraknya tidak menunggu video); `false` = kursor ikut di dalam video seperti versi lama |
 | `-port` | `8787` | port TCP + UDP |
 | `-port-tries` | `10` | kalau port dipakai, coba port berikutnya (8787, 8788, ... 8796). `1` = jangan pindah |
 | `-token` | acak | token di URL (`?k=...`); acak tiap kali jalan kecuali diisi |
@@ -127,6 +128,7 @@ sudo ufw allow 8787/udp
 - **Tajam lagi saat diam (x264):** encoder menjaga kualitas tetap dan memakai `-bitrate` hanya sebagai batas atas. Saat layar ramai bergerak, gambar bisa sedikit buram supaya tidak melewati batas; begitu diam, frame berikutnya menajamkannya lagi dalam sekitar satu detik. Layar sederhana atau diam memakai bitrate jauh di bawah batas. `-encoder va` dan `openh264` memakai bitrate tetap sebagai targetnya.
 - **Bitrate otomatis:** tablet melaporkan paket yang hilang dan waktu bolak-balik (rtt) sekitar sekali per detik. Kalau lebih dari 4% paket hilang atau rtt naik lebih dari 60 ms dari biasanya, batas bitrate turun 30% (paling rendah 1/8 dari `-bitrate`, minimal 300 kbps), jadi gambar sedikit buram sebentar tapi tidak tertinggal. Begitu Wi-Fi lega, batasnya naik lagi 15% per detik sampai `-bitrate`. Terminal mencatat setiap penurunan, dan statistik di tablet menampilkan batas yang sedang dipakai.
 - **Pulih cepat:** kalau tablet kehilangan gambar (paket hilang yang tidak terkirim ulang), PC langsung mengirim keyframe baru, paling sering sekali per detik.
+- **Kursor terpisah dari video:** seperti Chrome Remote Desktop, kursor PC tidak ikut di-encode. Aplikasi membaca layar langsung dari PipeWire beserta posisi dan gambar kursornya, lalu halaman tablet menggambar kursor itu di atas video. Bentuknya ikut berubah (panah, tangan, garis teks, panah resize), geraknya tidak menunggu frame video, dan menggerakkan mouse tidak membuat seluruh layar di-encode ulang. Kalau tablet dipakai dengan mouse, kursor langsung mengikuti mouse tablet. Kalau library PipeWire tidak bisa dimuat, kursor kembali digambar di video. `-cursor-local=false` memaksa cara lama.
 - **Cara kerjanya:** encoder berjalan sebagai proses anak dari binary yang sama dan memuat library GStreamer langsung, supaya bitrate bisa diubah dan keyframe bisa diminta saat berjalan. Kalau library itu tidak bisa dimuat, aplikasi kembali memakai `gst-launch-1.0` tanpa bitrate otomatis.
 - **Beban PC:** konversi warna (BGRx ke YUV) memakai semua core CPU; di tes 2800x1840 dengan 4 core turun dari sekitar 10 ms ke 4 ms per frame. Dengan `-encoder va`, konversi dan encode sama-sama di GPU (`vapostproc` + `vah264enc`).
 - **Memasang encoder GPU (Ubuntu):** `sudo apt install vainfo gstreamer1.0-plugins-bad` plus `intel-media-va-driver-non-free` (Intel) atau `mesa-va-drivers` (AMD). Cek `vainfo | grep -i h264` harus ada `VAEntrypointEncSlice` atau `EncSliceLP`, lalu `rm -rf ~/.cache/gstreamer-1.0` dan `gst-inspect-1.0 vah264enc`.
@@ -157,6 +159,7 @@ Sudah (otomatis, `go test ./...`, di Ubuntu 24.04 tanpa desktop):
 - Token salah ditolak (401).
 - Urutan panggilan D-Bus ke Mutter (CreateSession, RecordVirtual, Start, PipeWireStreamAdded, input, Stop), diuji terhadap **Mutter palsu** di bus D-Bus pribadi.
 - Binary dibuild untuk linux/amd64 dan linux/arm64, tanpa cgo; library GStreamer dimuat saat berjalan.
+- Pembaca PipeWire sendiri menerima frame dari sumber PipeWire uji (bukan GNOME) dan meneruskannya ke encoder pada fps yang dipilih. Pembacaan data kursor (posisi, gambar, kursor disembunyikan) diuji dengan data buatan; pesan kursor sampai ke klien WebRTC.
 
 Belum (butuh desktop GNOME sungguhan dan tablet):
 
@@ -165,6 +168,7 @@ Belum (butuh desktop GNOME sungguhan dan tablet):
 - Halaman web di Safari iPad / Chrome Android (sintaks JavaScript sudah dicek, tapi belum dibuka di browser sungguhan).
 - Latensi dan beban CPU di komputermu.
 - Encoder `va` (tidak ada GPU di lingkungan uji).
+- Kursor dari GNOME sungguhan: sumber PipeWire uji tidak mengirim data kursor, jadi bentuk dan posisinya baru teruji di desktopmu. Kalau ada masalah, jalankan dengan `-cursor-local=false`.
 
 Urutan uji yang disarankan di komputermu:
 
@@ -186,6 +190,7 @@ Urutan uji yang disarankan di komputermu:
 | Halaman terbuka, video tidak muncul / "Koneksi putus" | UDP 8787 diblokir firewall. Buka `8787/udp`. |
 | Log bilang "port 8787 sudah dipakai, pindah ke port 8788" | Normal: ada program lain di 8787, jadi dipakai port kosong berikutnya. URL dan QR sudah memakai port baru. Buka port itu di firewall, atau pilih sendiri dengan `-port`. |
 | Video muncul tapi hanya update saat klik (Ubuntu 26.04) | Dilaporkan di GNOME terbaru: virtual monitor tidak update saat kursor bergerak. Workaround: tambahkan `export MUTTER_DEBUG_DISABLE_HW_CURSORS=1` ke `~/.profile`, lalu logout/login. |
+| Kursor tidak muncul di tablet, atau `encoder berhenti` setelah update | Jalankan dengan `-cursor-local=false` (kursor kembali di video) dan kirim log terminalnya. |
 | Gambar buram | Pakai `-size` sesuai saran halaman, naikkan `-bitrate`. |
 | Patah-patah / CPU tinggi | Turunkan `-size`/`-fps`, atau `-encoder va` kalau ada GPU Intel/AMD. |
 | Layar hitam ~1 detik saat baru tersambung | Normal: menunggu keyframe berikutnya (`-gop`). |
@@ -202,8 +207,10 @@ cmd/tablet-display/          main: flag, preflight, URL + QR, siklus hidup
 internal/display/            interface Backend/Session/Input (bagian khusus OS)
 internal/display/mutter/     backend GNOME: D-Bus ScreenCast + RemoteDesktop Mutter
 internal/display/testsrc/    backend pola uji (videotestsrc), untuk cek jaringan
-internal/encoder/            menjalankan gst-launch-1.0, membaca frame H.264 (GDP)
-internal/server/             HTTP + WebRTC (pion), input dari data channel
+internal/encoder/            proses encoder (library GStreamer, cadangan gst-launch-1.0),
+                             pembaca PipeWire + kursor, membaca frame H.264 (GDP)
+internal/server/             HTTP + WebRTC (pion), input dan kursor lewat data channel,
+                             bitrate otomatis
 internal/server/web/         halaman tablet (di-embed ke binary)
 internal/netutil/            mencari IP LAN
 ```

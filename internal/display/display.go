@@ -19,7 +19,16 @@ type CursorMode int
 const (
 	CursorHidden   CursorMode = iota // cursor not drawn
 	CursorEmbedded                   // cursor drawn into the video frames
+	// CursorMetadata leaves the cursor out of the frames and sends its
+	// position and shape alongside them, so the tablet can draw it at once.
+	CursorMetadata
 )
+
+// PipeWireSession is a Session whose video is a PipeWire stream that the
+// encoder can read itself (needed for CursorMetadata).
+type PipeWireSession interface {
+	PipeWireNode() uint32
+}
 
 // Options configures a new virtual display.
 type Options struct {
