@@ -46,7 +46,7 @@ func main() {
 		portTries = flag.Int("port-tries", 10, "kalau port dipakai, coba port berikutnya sampai sekian kali (1 = jangan pindah)")
 		size      = flag.String("size", "1920x1080", "ukuran monitor virtual, LEBARxTINGGI (halaman tablet menyarankan ukuran idealnya)")
 		fps       = flag.Int("fps", 30, "frame per detik")
-		bitrate   = flag.Int("bitrate", 8000, "bitrate video dalam kbps")
+		bitrate   = flag.Int("bitrate", 8000, "batas atas bitrate video dalam kbps (x264: hanya terpakai saat layar ramai)")
 		enc       = flag.String("encoder", "x264", "encoder H.264: x264, openh264, va")
 		encCustom = flag.String("encoder-pipeline", "", "elemen encoder GStreamer sendiri, menggantikan -encoder (lanjutan)")
 		gop       = flag.Int("gop", 0, "jarak keyframe dalam frame (0 = sama dengan -fps, artinya tiap 1 detik)")

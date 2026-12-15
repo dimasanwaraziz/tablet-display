@@ -105,7 +105,7 @@ sudo ufw allow 8787/udp
 |---|---|---|
 | `-size` | `1920x1080` | ukuran monitor virtual |
 | `-fps` | `30` | frame per detik (60 lebih halus, lebih berat) |
-| `-bitrate` | `8000` | kbps; naikkan kalau teks buram, turunkan kalau patah-patah |
+| `-bitrate` | `8000` | batas atas dalam kbps; naikkan kalau buram saat bergerak, turunkan kalau patah-patah |
 | `-encoder` | `x264` | `x264` (software), `openh264` (software), `va` (GPU Intel/AMD via VA-API) |
 | `-encoder-pipeline` | | elemen GStreamer sendiri, mis. `"nvh264enc bitrate=8000"` (lanjutan) |
 | `-gop` | = fps | jarak keyframe; viewer baru menunggu sampai keyframe berikutnya |
@@ -124,6 +124,7 @@ sudo ufw allow 8787/udp
 - **FPS:** `-fps 60` (default 30, maksimal 120). Lebih mulus, tapi PC meng-encode dua kali lebih banyak.
 - **Delay:** lewat Wi-Fi tidak bisa nol. Yang paling membantu: `-size` sesuai tablet, `-encoder va` (encode di GPU Intel/AMD), `-bitrate` lebih kecil, dan Wi-Fi 5 GHz.
 - **Hanya saat layar berubah:** seperti Chrome Remote Desktop, frame hanya di-encode kalau ada yang berubah di monitor virtual (plus satu frame per detik saat diam). Layar diam hampir tidak memakai CPU. Tablet yang baru tersambung langsung menerima frame sejak keyframe terakhir, jadi gambarnya muncul walau layar sedang diam.
+- **Tajam lagi saat diam (x264):** encoder menjaga kualitas tetap dan memakai `-bitrate` hanya sebagai batas atas. Saat layar ramai bergerak, gambar bisa sedikit buram supaya tidak melewati batas; begitu diam, frame berikutnya menajamkannya lagi dalam sekitar satu detik. Layar sederhana atau diam memakai bitrate jauh di bawah batas. Ini tidak menurunkan bitrate saat Wi-Fi melambat. `-encoder va` dan `openh264` masih memakai bitrate tetap.
 - **Beban PC:** konversi warna (BGRx ke YUV) memakai semua core CPU; di tes 2800x1840 dengan 4 core turun dari sekitar 10 ms ke 4 ms per frame. Dengan `-encoder va`, konversi dan encode sama-sama di GPU (`vapostproc` + `vah264enc`).
 - **Memasang encoder GPU (Ubuntu):** `sudo apt install vainfo gstreamer1.0-plugins-bad` plus `intel-media-va-driver-non-free` (Intel) atau `mesa-va-drivers` (AMD). Cek `vainfo | grep -i h264` harus ada `VAEntrypointEncSlice` atau `EncSliceLP`, lalu `rm -rf ~/.cache/gstreamer-1.0` dan `gst-inspect-1.0 vah264enc`.
 

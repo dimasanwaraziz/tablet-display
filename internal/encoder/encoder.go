@@ -48,7 +48,13 @@ type Config struct {
 // %[2]d = GOP length in frames.
 var Presets = map[string]string{
 	// Software, works everywhere, decent CPU use at 1080p30.
-	"x264": "x264enc tune=zerolatency speed-preset=ultrafast bitrate=%[1]d key-int-max=%[2]d bframes=0",
+	// pass=qual aims at a fixed picture quality (quantizer 20) and treats
+	// bitrate as a ceiling: a busy screen is held to the bitrate, a still
+	// or simple one costs only what it needs. Because frames keep coming
+	// (once a second on a still screen), a picture that went soft while
+	// moving gets sharp again shortly after it stops, like Chrome Remote
+	// Desktop.
+	"x264": "x264enc tune=zerolatency speed-preset=ultrafast pass=qual quantizer=20 bitrate=%[1]d key-int-max=%[2]d bframes=0",
 	// Cisco's software encoder; on Fedora this is often available when x264 isn't.
 	"openh264": "openh264enc bitrate=%[1]d000 gop-size=%[2]d complexity=low rate-control=bitrate",
 	// Intel/AMD hardware encoding via VA-API (GStreamer 1.22+ "va" plugin).
