@@ -34,4 +34,5 @@ type pwCapture struct {
 	appsrc    uintptr
 	onCursor  func(Cursor, bool)
 	onError   func(error)
+	logf      func(format string, args ...any)
 }

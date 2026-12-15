@@ -324,9 +324,19 @@ func readCursorUpdates(r io.Reader, on func(CursorUpdate)) {
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64<<10), 4<<20)
 	for sc.Scan() {
-		var u CursorUpdate
-		if json.Unmarshal(sc.Bytes(), &u) == nil && on != nil {
-			on(u)
+		var line struct {
+			CursorUpdate
+			Log string `json:"log"`
+		}
+		if json.Unmarshal(sc.Bytes(), &line) != nil {
+			continue
+		}
+		if line.Log != "" {
+			log.Printf("encoder: %s", line.Log)
+			continue
+		}
+		if on != nil {
+			on(line.CursorUpdate)
 		}
 	}
 }

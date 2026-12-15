@@ -263,11 +263,9 @@ func bufferParams() [][]byte {
 		key(spaParamMetaType)
 		cursor.id(spaMetaCursor)
 		key(spaParamMetaSize)
-		cursor.choice(spaChoiceRange, spaTypeInt, 4, 3, func() {
-			cursor.u32(uint32(cursorMetaSize(64, 64)))
-			cursor.u32(uint32(cursorMetaSize(1, 1)))
-			cursor.u32(uint32(cursorMetaSize(384, 384)))
-		})
+		// The same fixed size GNOME offers: it writes cursors up to
+		// 384x384 without checking the room it has.
+		cursor.int(cursorMetaSize(384, 384))
 	})
 	return [][]byte{buffers.b, header.b, cursor.b}
 }
@@ -382,6 +380,12 @@ type pwCapture struct {
 	appsrc        uintptr
 	onCursor      func(Cursor, bool)
 	onError       func(error)
+	logf          func(format string, args ...any) // notes for the user's log
+	checkedMetas  bool
+	sawCursor     bool
+	sawVisible    bool
+	sawHidden     bool
+	hotX, hotY    int // GNOME sends the hotspot only with a new picture
 	loop, stream  uintptr
 	format        uint32
 	fw, fh        int
@@ -608,12 +612,54 @@ func (c *pwCapture) readCursorMetas(pwBuf unsafe.Pointer) {
 	sb := *(*unsafe.Pointer)(pwBuf)
 	nMetas := *(*uint32)(sb)
 	metas := *(*unsafe.Pointer)(unsafe.Add(sb, 8))
+	if !c.checkedMetas && c.logf != nil {
+		c.checkedMetas = true
+		size := -1
+		for i := uint32(0); i < nMetas; i++ {
+			m := unsafe.Add(metas, 16*uintptr(i))
+			if *(*uint32)(m) == spaMetaCursor {
+				size = int(*(*uint32)(unsafe.Add(m, 4)))
+			}
+		}
+		if size < 0 {
+			c.logf("kursor: GNOME tidak menyertakan data kursor di frame (%d meta); jalankan dengan -cursor-local=false", nMetas)
+		} else {
+			c.logf("kursor: frame dari GNOME membawa data kursor (%d byte)", size)
+		}
+	}
 	for i := uint32(0); i < nMetas; i++ {
 		m := unsafe.Add(metas, 16*uintptr(i))
 		if *(*uint32)(m) != spaMetaCursor {
 			continue
 		}
 		cur, changed, ok := readCursor(*(*unsafe.Pointer)(unsafe.Add(m, 8)), int(*(*uint32)(unsafe.Add(m, 4))))
+		if ok && cur.Visible {
+			if changed {
+				c.hotX, c.hotY = cur.HotX, cur.HotY
+			} else {
+				cur.HotX, cur.HotY = c.hotX, c.hotY
+			}
+		}
+		if ok && c.logf != nil && !c.sawCursor {
+			c.sawCursor = true
+			switch {
+			case !cur.Visible:
+				c.logf("kursor: GNOME melaporkan kursor tidak ada di monitor ini (pindahkan mouse PC ke monitor tablet)")
+			case cur.Image != nil:
+				c.logf("kursor: data pertama dari GNOME, posisi %d,%d, gambar %dx%d", cur.X, cur.Y, cur.Width, cur.Height)
+			default:
+				c.logf("kursor: data pertama dari GNOME, posisi %d,%d, belum ada gambar", cur.X, cur.Y)
+			}
+		}
+		if ok && c.logf != nil && c.sawCursor && !c.sawVisible && cur.Visible {
+			c.sawVisible = true
+			if c.sawHidden {
+				c.logf("kursor: masuk ke monitor tablet di %d,%d", cur.X, cur.Y)
+			}
+		}
+		if ok && !cur.Visible {
+			c.sawHidden = true
+		}
 		if ok && (changed || cur.Visible != c.lastCursorVis || cur.X != c.lastX || cur.Y != c.lastY) {
 			c.lastCursorVis, c.lastX, c.lastY = cur.Visible, cur.X, cur.Y
 			c.onCursor(cur, changed)

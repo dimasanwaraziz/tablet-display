@@ -84,6 +84,7 @@ func ChildMain() int {
 		}
 		out := newCursorWriter(os.NewFile(3, "cursor"))
 		pwc.onCursor = out.write
+		pwc.logf = out.logf
 		pwc.onError = func(err error) {
 			fmt.Fprintln(os.Stderr, err)
 			p.stop()
@@ -123,6 +124,18 @@ type cursorWriter struct {
 }
 
 func newCursorWriter(f *os.File) *cursorWriter { return &cursorWriter{f: f} }
+
+// logf sends a line for the parent's log (the child's stderr is only shown
+// when it fails).
+func (w *cursorWriter) logf(format string, args ...any) {
+	b, err := json.Marshal(map[string]string{"log": fmt.Sprintf(format, args...)})
+	if err != nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, _ = w.f.Write(append(b, '\n'))
+}
 
 func (w *cursorWriter) write(c Cursor, shapeChanged bool) {
 	u := CursorUpdate{Visible: c.Visible, X: c.X, Y: c.Y, HotX: c.HotX, HotY: c.HotY}

@@ -167,6 +167,11 @@ function onCursor(m) {
   placeCursor();
 }
 curEl.onload = placeCursor;
+function cursorText() {
+  if (!cur) return "belum ada data dari PC (di video atau belum bergerak)";
+  return (cur.v ? "di monitor ini" : "di monitor lain / disembunyikan GNOME") +
+    (curEl.naturalWidth ? ", gambar " + curEl.naturalWidth + "x" + curEl.naturalHeight : ", belum ada gambar");
+}
 window.addEventListener("resize", placeCursor);
 
 video.addEventListener("pointerdown", (e) => {
@@ -304,6 +309,7 @@ async function tickStats() {
     "PC      " + fmt(srv && srv.fps) + " fps (maks " + fmt(srv && srv.target) + ", turun saat layar diam)  antrian " + fmt(lag) + " ms\n" +
     "Wi-Fi   rtt " + fmt(rtt) + " ms  hilang " + fmt(lossPct, 1) + "%  " + fmt(kbps) + " kbps" + (srv && srv.limit ? " (batas " + fmt(srv.limit) + ")" : "") + "\n" +
     "Tablet  " + fmt(fps) + " fps  buffer " + fmt(buf) + " ms  decode " + fmt(dec, 1) + " ms  drop " + fmt(dropped) + "\n" +
+    "Kursor  " + cursorText() + "\n" +
     "Penyebab utama: " + cause;
 }
 
