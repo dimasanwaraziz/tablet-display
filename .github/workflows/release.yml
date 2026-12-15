@@ -57,4 +57,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ github.ref_name }}
-        run: gh release create "$VERSION" dist/* --title "$VERSION" --generate-notes
+        # Rilis bisa sudah ada kalau dibuat dari halaman Releases di GitHub;
+        # kalau begitu, binary-nya cukup diunggah ke rilis itu.
+        run: |
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" dist/* --clobber
+          else
+            gh release create "$VERSION" dist/* --title "$VERSION" --generate-notes
+          fi
