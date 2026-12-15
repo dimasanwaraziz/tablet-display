@@ -265,7 +265,7 @@ async function tickStats() {
   statsEl.textContent =
     "Perkiraan delay  ~" + fmt(est) + " ms\n" +
     "PC      " + fmt(srv && srv.fps) + " fps (maks " + fmt(srv && srv.target) + ", turun saat layar diam)  antrian " + fmt(lag) + " ms\n" +
-    "Wi-Fi   rtt " + fmt(rtt) + " ms  hilang " + fmt(lossPct, 1) + "%  " + fmt(kbps) + " kbps\n" +
+    "Wi-Fi   rtt " + fmt(rtt) + " ms  hilang " + fmt(lossPct, 1) + "%  " + fmt(kbps) + " kbps" + (srv && srv.limit ? " (batas " + fmt(srv.limit) + ")" : "") + "\n" +
     "Tablet  " + fmt(fps) + " fps  buffer " + fmt(buf) + " ms  decode " + fmt(dec, 1) + " ms  drop " + fmt(dropped) + "\n" +
     "Penyebab utama: " + cause;
 }

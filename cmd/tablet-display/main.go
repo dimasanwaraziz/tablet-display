@@ -41,6 +41,9 @@ import (
 var version = "dev"
 
 func main() {
+	if encoder.IsChild() {
+		os.Exit(encoder.ChildMain())
+	}
 	var (
 		port      = flag.Int("port", 8787, "port HTTP (TCP) dan WebRTC (UDP); buka keduanya di firewall")
 		portTries = flag.Int("port-tries", 10, "kalau port dipakai, coba port berikutnya sampai sekian kali (1 = jangan pindah)")
@@ -186,11 +189,13 @@ func listen(port, tries int, cfg server.Config) (*server.Server, net.Listener, i
 // crash. It gives up after several quick failures in a row, which usually
 // means a missing plugin or a broken pipeline rather than a hiccup.
 func runEncoder(ctx context.Context, cfg encoder.Config, srv *server.Server) error {
+	enc := encoder.New(cfg)
+	srv.SetEncoder(enc)
 	quickFails := 0
 	for {
 		start := time.Now()
 		frames := 0
-		err := encoder.Run(ctx, cfg, func(f encoder.Frame) {
+		err := enc.Run(ctx, func(f encoder.Frame) {
 			if frames == 0 {
 				log.Printf("encoder: frame pertama diterima (%d byte)", len(f.Data))
 			}

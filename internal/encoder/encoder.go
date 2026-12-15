@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -70,6 +71,9 @@ func (c Config) Pipeline() (string, error) {
 			return "", fmt.Errorf("encoder %q tidak dikenal (pilihan: x264, openh264, va, atau pakai -encoder-pipeline)", c.Encoder)
 		}
 		enc = fmt.Sprintf(tmpl, c.BitrateKbps, c.GOP)
+		// Name the encoder so its bitrate can be changed while it runs.
+		name, rest, _ := strings.Cut(enc, " ")
+		enc = name + " name=enc " + rest
 	}
 	// 1. caps right after the source: for a Mutter virtual monitor these
 	//    caps decide the monitor's size.
@@ -91,7 +95,7 @@ func (c Config) Pipeline() (string, error) {
 		"h264parse config-interval=-1",
 		"video/x-h264,stream-format=byte-stream,alignment=au",
 		"gdppay",
-		"fdsink fd=1 sync=false",
+		"fdsink name=out fd=1 sync=false",
 	)
 	return strings.Join(parts, " ! "), nil
 }
@@ -134,14 +138,145 @@ func (c Config) Elements() ([]string, error) {
 	return els, nil
 }
 
+// Encoder runs the pipeline in a child process and lets the server steer
+// it while it runs: lower or raise the bitrate when the Wi-Fi gets worse or
+// better, and ask for a keyframe when a viewer lost packets.
+//
+// The child is this same binary started again in encoder mode (see
+// ChildMain). It loads the GStreamer library itself, so it can change
+// element properties while playing, which gst-launch-1.0 cannot. A crash
+// in a video driver still only takes the child down. If the library can't
+// be loaded, the encoder falls back to gst-launch-1.0 without steering.
+type Encoder struct {
+	cfg Config
+
+	mu      sync.Mutex
+	ctl     io.Writer // control pipe of the running child; nil if none
+	kbps    int       // current bitrate limit
+	noChild bool      // GStreamer library missing: use gst-launch-1.0
+}
+
+// New returns an encoder for cfg; call Run to start it.
+func New(cfg Config) *Encoder { return &Encoder{cfg: cfg, kbps: cfg.BitrateKbps} }
+
+// MaxBitrate is the bitrate from the config, the ceiling for SetBitrate.
+func (e *Encoder) MaxBitrate() int { return e.cfg.BitrateKbps }
+
+// SetBitrate changes the bitrate limit in kbps. The running encoder takes it
+// at once; a restarted one starts with it. It reports whether a running
+// encoder could be told.
+func (e *Encoder) SetBitrate(kbps int) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.kbps = kbps
+	return e.sendLocked(fmt.Sprintf("bitrate %d\n", e.propValue(kbps)))
+}
+
+// ForceKeyframe asks the encoder for a keyframe now.
+func (e *Encoder) ForceKeyframe() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.sendLocked("key\n")
+}
+
+// Steerable reports whether bitrate and keyframe requests reach the encoder.
+func (e *Encoder) Steerable() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.ctl != nil && e.cfg.Custom == ""
+}
+
+func (e *Encoder) sendLocked(line string) bool {
+	if e.ctl == nil {
+		return false
+	}
+	_, err := io.WriteString(e.ctl, line)
+	return err == nil
+}
+
+// propValue converts kbps into the encoder's own bitrate unit.
+func (e *Encoder) propValue(kbps int) int {
+	if e.cfg.Encoder == "openh264" {
+		return kbps * 1000 // bit/s
+	}
+	return kbps
+}
+
 // Run starts the pipeline and calls onFrame for every access unit until ctx
-// is cancelled or the process exits. It returns the process error, with
-// GStreamer's own error messages attached.
-func Run(ctx context.Context, cfg Config, onFrame func(Frame)) error {
-	pipeline, err := cfg.Pipeline()
+// is cancelled or the pipeline stops. It returns the error, with
+// GStreamer's own messages attached.
+func (e *Encoder) Run(ctx context.Context, onFrame func(Frame)) error {
+	pipeline, err := e.cfg.Pipeline()
 	if err != nil {
 		return err
 	}
+	e.mu.Lock()
+	useChild := !e.noChild
+	e.mu.Unlock()
+	if useChild {
+		err, fallback := e.runChild(ctx, pipeline, onFrame)
+		if !fallback {
+			return err
+		}
+		log.Printf("encoder: %v; pakai gst-launch-1.0 (bitrate otomatis tidak aktif)", err)
+		e.mu.Lock()
+		e.noChild = true
+		e.mu.Unlock()
+	}
+	return runLaunch(ctx, pipeline, onFrame)
+}
+
+// childNoGst is the child's exit code when the GStreamer library is missing.
+const childNoGst = 3
+
+func (e *Encoder) runChild(ctx context.Context, pipeline string, onFrame func(Frame)) (err error, fallback bool) {
+	exe, err := os.Executable()
+	if err != nil {
+		return err, true
+	}
+	log.Printf("encoder: %s", pipeline)
+	cmd := exec.CommandContext(ctx, exe, pipeline)
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	cmd.WaitDelay = 3 * time.Second
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err, false
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err, false
+	}
+	stderr := &tailBuffer{max: 4096}
+	cmd.Stderr = stderr
+	if err := cmd.Start(); err != nil {
+		return err, true
+	}
+	e.mu.Lock()
+	e.ctl = stdin
+	if e.kbps != e.cfg.BitrateKbps {
+		e.sendLocked(fmt.Sprintf("bitrate %d\n", e.propValue(e.kbps)))
+	}
+	e.mu.Unlock()
+	frames := 0
+	readErr := ReadGDP(stdout, func(f Frame) { frames++; onFrame(f) })
+	e.mu.Lock()
+	e.ctl = nil
+	e.mu.Unlock()
+	stdin.Close()
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err(), false
+	}
+	var exitErr *exec.ExitError
+	if frames == 0 && errors.As(waitErr, &exitErr) && exitErr.ExitCode() == childNoGst {
+		return fmt.Errorf("library GStreamer tidak bisa dimuat (%s)", strings.TrimSpace(stderr.String())), true
+	}
+	return withStderr(waitErr, readErr, stderr), false
+}
+
+// runLaunch runs the pipeline with gst-launch-1.0; nothing can be changed
+// while it runs.
+func runLaunch(ctx context.Context, pipeline string, onFrame func(Frame)) error {
 	log.Printf("encoder: gst-launch-1.0 -q %s", pipeline)
 	// gst-launch-1.0 escapes spaces inside each argument, so the pipeline
 	// must be passed as separate words, not one string.
@@ -161,6 +296,10 @@ func Run(ctx context.Context, cfg Config, onFrame func(Frame)) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	return withStderr(waitErr, readErr, stderr)
+}
+
+func withStderr(waitErr, readErr error, stderr *tailBuffer) error {
 	if waitErr == nil && readErr != nil && !errors.Is(readErr, io.EOF) {
 		waitErr = readErr
 	}

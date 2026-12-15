@@ -37,7 +37,7 @@ jobs:
           go-version-file: go.mod
       - name: Build
         env:
-          CGO_ENABLED: "0" # pure Go: one static binary, no libc version issues
+          CGO_ENABLED: "0" # pure Go, no C compiler; GStreamer is loaded at run time (purego)
           VERSION: ${{ github.ref_name }}
         run: |
           set -eu

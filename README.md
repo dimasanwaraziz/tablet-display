@@ -19,7 +19,7 @@ komputer (GNOME Wayland)                                  tablet
 ## Kebutuhan
 
 - Linux dengan **GNOME di Wayland** (GNOME 40 ke atas; Ubuntu 22.04+, Fedora 34+). Cek: `echo $XDG_SESSION_TYPE` harus `wayland`.
-- GStreamer + plugin PipeWire (binary ini memanggil `gst-launch-1.0`, jadi GStreamer tetap harus terpasang walaupun binary-nya sendiri statis):
+- GStreamer + plugin PipeWire (binary ini memuat library GStreamer dan memakai `gst-launch-1.0` sebagai cadangan, jadi GStreamer harus terpasang):
 
   Ubuntu/Debian:
   ```bash
@@ -124,7 +124,10 @@ sudo ufw allow 8787/udp
 - **FPS:** `-fps 60` (default 30, maksimal 120). Lebih mulus, tapi PC meng-encode dua kali lebih banyak.
 - **Delay:** lewat Wi-Fi tidak bisa nol. Yang paling membantu: `-size` sesuai tablet, `-encoder va` (encode di GPU Intel/AMD), `-bitrate` lebih kecil, dan Wi-Fi 5 GHz.
 - **Hanya saat layar berubah:** seperti Chrome Remote Desktop, frame hanya di-encode kalau ada yang berubah di monitor virtual (plus satu frame per detik saat diam). Layar diam hampir tidak memakai CPU. Tablet yang baru tersambung langsung menerima frame sejak keyframe terakhir, jadi gambarnya muncul walau layar sedang diam.
-- **Tajam lagi saat diam (x264):** encoder menjaga kualitas tetap dan memakai `-bitrate` hanya sebagai batas atas. Saat layar ramai bergerak, gambar bisa sedikit buram supaya tidak melewati batas; begitu diam, frame berikutnya menajamkannya lagi dalam sekitar satu detik. Layar sederhana atau diam memakai bitrate jauh di bawah batas. Ini tidak menurunkan bitrate saat Wi-Fi melambat. `-encoder va` dan `openh264` masih memakai bitrate tetap.
+- **Tajam lagi saat diam (x264):** encoder menjaga kualitas tetap dan memakai `-bitrate` hanya sebagai batas atas. Saat layar ramai bergerak, gambar bisa sedikit buram supaya tidak melewati batas; begitu diam, frame berikutnya menajamkannya lagi dalam sekitar satu detik. Layar sederhana atau diam memakai bitrate jauh di bawah batas. `-encoder va` dan `openh264` memakai bitrate tetap sebagai targetnya.
+- **Bitrate otomatis:** tablet melaporkan paket yang hilang dan waktu bolak-balik (rtt) sekitar sekali per detik. Kalau lebih dari 4% paket hilang atau rtt naik lebih dari 60 ms dari biasanya, batas bitrate turun 30% (paling rendah 1/8 dari `-bitrate`, minimal 300 kbps), jadi gambar sedikit buram sebentar tapi tidak tertinggal. Begitu Wi-Fi lega, batasnya naik lagi 15% per detik sampai `-bitrate`. Terminal mencatat setiap penurunan, dan statistik di tablet menampilkan batas yang sedang dipakai.
+- **Pulih cepat:** kalau tablet kehilangan gambar (paket hilang yang tidak terkirim ulang), PC langsung mengirim keyframe baru, paling sering sekali per detik.
+- **Cara kerjanya:** encoder berjalan sebagai proses anak dari binary yang sama dan memuat library GStreamer langsung, supaya bitrate bisa diubah dan keyframe bisa diminta saat berjalan. Kalau library itu tidak bisa dimuat, aplikasi kembali memakai `gst-launch-1.0` tanpa bitrate otomatis.
 - **Beban PC:** konversi warna (BGRx ke YUV) memakai semua core CPU; di tes 2800x1840 dengan 4 core turun dari sekitar 10 ms ke 4 ms per frame. Dengan `-encoder va`, konversi dan encode sama-sama di GPU (`vapostproc` + `vah264enc`).
 - **Memasang encoder GPU (Ubuntu):** `sudo apt install vainfo gstreamer1.0-plugins-bad` plus `intel-media-va-driver-non-free` (Intel) atau `mesa-va-drivers` (AMD). Cek `vainfo | grep -i h264` harus ada `VAEntrypointEncSlice` atau `EncSliceLP`, lalu `rm -rf ~/.cache/gstreamer-1.0` dan `gst-inspect-1.0 vah264enc`.
 
@@ -134,7 +137,7 @@ sudo ufw allow 8787/udp
 |---|---|
 | Perkiraan delay | antrian PC + setengah rtt + buffer + decode + 1 frame. Perkiraan, tanpa waktu tangkap layar dan tampil di layar tablet. |
 | PC | fps yang keluar dari encoder (turun saat layar diam, maksimal sebesar `-fps`) dan antrian (berapa ms encoder tertinggal; 0 = sanggup). |
-| Wi-Fi | rtt lewat data channel, paket hilang, bitrate yang diterima. |
+| Wi-Fi | rtt lewat data channel, paket hilang, bitrate yang diterima, dan batas bitrate yang sedang dipakai PC. |
 | Tablet | fps yang di-decode, jitter buffer, waktu decode per frame, frame yang dibuang. |
 | Penyebab utama | tebakan kasar dari angka di atas, dengan saran. |
 
@@ -153,7 +156,7 @@ Sudah (otomatis, `go test ./...`, di Ubuntu 24.04 tanpa desktop):
 - Klien WebRTC (pion, dengan alur yang sama seperti halaman web) tersambung lewat satu port UDP, menerima keyframe dan frame H.264, dan sentuhan/klik yang dikirim sampai ke server.
 - Token salah ditolak (401).
 - Urutan panggilan D-Bus ke Mutter (CreateSession, RecordVirtual, Start, PipeWireStreamAdded, input, Stop), diuji terhadap **Mutter palsu** di bus D-Bus pribadi.
-- Binary dibuild untuk linux/amd64 dan linux/arm64 (statis, tanpa cgo).
+- Binary dibuild untuk linux/amd64 dan linux/arm64, tanpa cgo; library GStreamer dimuat saat berjalan.
 
 Belum (butuh desktop GNOME sungguhan dan tablet):
 

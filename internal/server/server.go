@@ -18,6 +18,7 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 
@@ -57,6 +58,7 @@ type Server struct {
 	viewers map[*viewer]struct{}
 	lastPTS time.Duration
 	stats   encStats
+	rate    rateControl
 	// gop holds every frame since the last keyframe. Frames only come when
 	// the screen changes, so the next keyframe can be far away; a new
 	// viewer gets this burst at once and shows the current picture.
@@ -76,6 +78,7 @@ type viewer struct {
 	touches map[int]uint32 // browser pointerId -> touch slot
 	dc      *webrtc.DataChannel
 	mu      sync.Mutex
+	link    linkStats // network quality from RTCP reports
 }
 
 // New creates the server and opens the WebRTC UDP port.
@@ -176,17 +179,13 @@ func (s *Server) addViewer(offer webrtc.SessionDescription, remote string) (*web
 		pc.Close()
 		return nil, err
 	}
-	// RTCP must be read so interceptors (NACK etc.) work.
-	go func() {
-		buf := make([]byte, 1500)
-		for {
-			if _, _, err := sender.Read(buf); err != nil {
-				return
-			}
-		}
-	}()
-
 	v := &viewer{pc: pc, track: track, remote: remote, touches: map[int]uint32{}}
+	// RTCP must be read so interceptors (NACK etc.) work; it also carries
+	// loss, rtt and keyframe requests for rate control.
+	go s.readRTCP(v, func() ([]rtcp.Packet, error) {
+		pkts, _, err := sender.ReadRTCP()
+		return pkts, err
+	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		if dc.Label() != "input" {
 			return

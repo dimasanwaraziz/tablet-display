@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 
@@ -51,6 +54,15 @@ func (f *fakeSession) TouchDown(slot uint32, x, y float64) error { return f.rec(
 func (f *fakeSession) TouchMove(slot uint32, x, y float64) error { return f.rec("touchmove") }
 func (f *fakeSession) TouchUp(slot uint32) error                 { return f.rec("up") }
 
+// TestMain lets this test binary act as the encoder child process, the
+// way the real binary does.
+func TestMain(m *testing.M) {
+	if encoder.IsChild() {
+		os.Exit(encoder.ChildMain())
+	}
+	os.Exit(m.Run())
+}
+
 // TestEndToEnd runs the real GStreamer encoder with a test pattern, serves
 // it over WebRTC, connects a pion client the same way the web page does,
 // checks that H.264 keyframes and frames arrive, and sends touch input back.
@@ -67,11 +79,15 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer srv.Close()
+	// A long GOP, so a keyframe after a picture-loss request can only come
+	// from that request.
+	enc := encoder.New(encoder.Config{
+		Source: sess.GStreamerSource(), Width: 640, Height: 360, FPS: 30,
+		BitrateKbps: 1000, Encoder: "x264", GOP: 600,
+	})
+	srv.SetEncoder(enc)
 	go func() {
-		err := encoder.Run(ctx, encoder.Config{
-			Source: sess.GStreamerSource(), Width: 640, Height: 360, FPS: 30,
-			BitrateKbps: 1000, Encoder: "x264", GOP: 30,
-		}, srv.WriteFrame)
+		err := enc.Run(ctx, srv.WriteFrame)
 		if ctx.Err() == nil {
 			t.Errorf("encoder: %v", err)
 		}
@@ -115,8 +131,12 @@ func TestEndToEnd(t *testing.T) {
 
 	type stats struct{ frames, keyframes int }
 	got := make(chan stats, 1)
+	var keyframes atomic.Int32
+	var mediaSSRC atomic.Uint32
 	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		mediaSSRC.Store(uint32(tr.SSRC()))
 		var st stats
+		sent := false
 		var h264 codecs.H264Packet
 		var au []byte
 		for {
@@ -133,11 +153,12 @@ func TestEndToEnd(t *testing.T) {
 				st.frames++
 				if bytes.Contains(au, []byte{0, 0, 0, 1, 0x65}) || bytes.Contains(au, []byte{0, 0, 1, 0x65}) {
 					st.keyframes++
+					keyframes.Add(1)
 				}
 				au = au[:0]
-				if st.keyframes >= 1 && st.frames >= 15 {
+				if st.keyframes >= 1 && st.frames >= 15 && !sent {
 					got <- st
-					return
+					sent = true
 				}
 			}
 		}
@@ -170,6 +191,26 @@ func TestEndToEnd(t *testing.T) {
 		t.Logf("received %d frames, %d keyframes", st.frames, st.keyframes)
 	case <-ctx.Done():
 		t.Fatal("no video frames received")
+	}
+
+	// A picture-loss report makes the encoder send a keyframe at once.
+	if !enc.Steerable() {
+		t.Fatal("encoder child is not steerable")
+	}
+	before := keyframes.Load()
+	if err := pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: mediaSSRC.Load()}}); err != nil {
+		t.Fatal(err)
+	}
+	deadline0 := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline0) && keyframes.Load() == before {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if keyframes.Load() == before {
+		t.Fatal("no keyframe after picture loss indication")
+	}
+	// Lowering the bitrate while running is accepted.
+	if !enc.SetBitrate(500) {
+		t.Fatal("SetBitrate not delivered to the encoder")
 	}
 
 	select {
@@ -223,6 +264,9 @@ func TestEndToEnd(t *testing.T) {
 			case "stats":
 				if fps, _ := m["fps"].(float64); fps <= 0 {
 					t.Fatalf("stats with no frames: %v", m)
+				}
+				if limit, _ := m["limit"].(float64); limit <= 0 {
+					t.Fatalf("stats without a bitrate limit: %v", m)
 				}
 				t.Logf("stats: %v", m)
 				gotStats = true

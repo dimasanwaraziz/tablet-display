@@ -80,16 +80,19 @@ func (s *Server) statsLoop() {
 		case <-t.C:
 		}
 		fps, kbps, gap, lag := s.stats.snapshot(period)
-		msg := map[string]any{
-			"t": "stats", "fps": fps, "target": s.cfg.FPS, "kbps": kbps,
-			"gap": ms(gap), "lag": ms(lag),
-		}
 		s.mu.Lock()
 		vs := make([]*viewer, 0, len(s.viewers))
+		links := make([]*linkStats, 0, len(s.viewers))
 		for v := range s.viewers {
 			vs = append(vs, v)
+			links = append(links, &v.link)
 		}
 		s.mu.Unlock()
+		limit := s.adjustRate(time.Now(), links)
+		msg := map[string]any{
+			"t": "stats", "fps": fps, "target": s.cfg.FPS, "kbps": kbps,
+			"gap": ms(gap), "lag": ms(lag), "limit": limit,
+		}
 		for _, v := range vs {
 			v.sendJSON(msg)
 		}
