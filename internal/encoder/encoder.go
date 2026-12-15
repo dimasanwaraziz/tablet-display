@@ -71,7 +71,10 @@ var Presets = map[string]string{
 	// (once a second on a still screen), a picture that went soft while
 	// moving gets sharp again shortly after it stops, like Chrome Remote
 	// Desktop.
-	"x264": "x264enc tune=zerolatency speed-preset=ultrafast pass=qual quantizer=20 bitrate=%[1]d key-int-max=%[2]d bframes=0",
+	// vbv-buf-capacity=100: one frame may hold at most ~100 ms of bitrate.
+	// At the default 600 a keyframe reached ~500 KB at 8000 kbps; on Wi-Fi
+	// that burst held up the cursor messages behind it for 100-300 ms.
+	"x264": "x264enc tune=zerolatency speed-preset=ultrafast pass=qual quantizer=20 bitrate=%[1]d vbv-buf-capacity=100 key-int-max=%[2]d bframes=0",
 	// Cisco's software encoder; on Fedora this is often available when x264 isn't.
 	"openh264": "openh264enc bitrate=%[1]d000 gop-size=%[2]d complexity=low rate-control=bitrate",
 	// Intel/AMD hardware encoding via VA-API (GStreamer 1.22+ "va" plugin).

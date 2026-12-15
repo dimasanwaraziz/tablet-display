@@ -337,8 +337,15 @@ func (s *Server) WriteFrame(f encoder.Frame) {
 	}
 }
 
+// write sends f, dur after the previous frame. pion stamps a sample with
+// the RTP clock as it stands and only then adds its Duration, so the clock
+// is moved first by an empty sample (which sends nothing). Otherwise every
+// frame carries the previous frame's time: after a still screen the first
+// moving frame looks a whole pause late and the browser's jitter buffer
+// grows to hundreds of ms.
 func (v *viewer) write(f encoder.Frame, dur time.Duration) {
-	if err := v.track.WriteSample(media.Sample{Data: f.Data, Duration: dur}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+	_ = v.track.WriteSample(media.Sample{Duration: dur})
+	if err := v.track.WriteSample(media.Sample{Data: f.Data}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		log.Printf("viewer %s: kirim frame: %v", v.remote, err)
 	}
 }

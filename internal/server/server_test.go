@@ -364,7 +364,11 @@ func TestIdleViewerGetsPicture(t *testing.T) {
 	if _, err := pc.CreateDataChannel("input", nil); err != nil {
 		t.Fatal(err)
 	}
-	types := make(chan byte, 8)
+	type rtpFrame struct {
+		typ byte
+		ts  uint32
+	}
+	types := make(chan rtpFrame, 8)
 	pc.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
 		var h264 codecs.H264Packet
 		for {
@@ -376,7 +380,7 @@ func TestIdleViewerGetsPicture(t *testing.T) {
 			if err != nil || len(b) < 5 {
 				continue
 			}
-			types <- b[4]
+			types <- rtpFrame{b[4], pkt.Timestamp}
 		}
 	})
 	offer, err := pc.CreateOffer(nil)
@@ -402,16 +406,34 @@ func TestIdleViewerGetsPicture(t *testing.T) {
 	}
 
 	var got []byte
+	var ts []uint32
 	timeout := time.After(10 * time.Second)
-	for len(got) < 3 {
-		select {
-		case b := <-types:
-			got = append(got, b)
-		case <-timeout:
-			t.Fatalf("got NAL types %x, want 65 41 41 without new frames", got)
+	recv := func(n int) {
+		for len(got) < n {
+			select {
+			case f := <-types:
+				got, ts = append(got, f.typ), append(ts, f.ts)
+			case <-timeout:
+				t.Fatalf("got NAL types %x, want %d frames", got, n)
+			}
 		}
 	}
+	recv(3)
 	if !bytes.Equal(got, []byte{0x65, 0x41, 0x41}) {
 		t.Fatalf("got NAL types %x, want 65 41 41", got)
+	}
+
+	// The screen moves again after a second of stillness. Each frame must
+	// carry its own capture time: the first one a second after the last,
+	// the next one a frame later. Stamped with the previous frame's time,
+	// the first looks a second late and the browser buffers for it.
+	srv.WriteFrame(encoder.Frame{Data: nal(0x41), PTS: 1066 * time.Millisecond})
+	srv.WriteFrame(encoder.Frame{Data: nal(0x41), PTS: 1099 * time.Millisecond})
+	recv(5)
+	if d := ts[3] - ts[2]; d != 90000 {
+		t.Fatalf("after a 1 s pause the RTP clock moved %d ticks, want 90000", d)
+	}
+	if d := ts[4] - ts[3]; d != 2970 {
+		t.Fatalf("33 ms later the RTP clock moved %d ticks, want 2970", d)
 	}
 }

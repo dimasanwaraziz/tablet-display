@@ -470,7 +470,10 @@ func runPipeWire(c *pwCapture) error {
 	if c.stream == 0 {
 		return errors.New("pw_stream_new_simple gagal (PipeWire tidak berjalan?)")
 	}
-	format := videoEnumFormat(c.w, c.h, c.fps)
+	// GNOME sends the cursor only as often as frames, so ask for at least
+	// 60 a second: at 30 a PC touchpad moves the tablet's cursor in steps.
+	// offer still encodes no more than c.fps.
+	format := videoEnumFormat(c.w, c.h, max(c.fps, 60))
 	params := []unsafe.Pointer{unsafe.Pointer(&format[0])}
 	if r := pwStreamConnect(c.stream, pwDirectionInput, c.node, pwStreamFlagAutoconn|pwStreamFlagMapBufs, unsafe.Pointer(&params[0]), 1); r < 0 {
 		return fmt.Errorf("pw_stream_connect ke node %d gagal (%d)", c.node, r)
