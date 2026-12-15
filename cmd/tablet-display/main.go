@@ -276,21 +276,15 @@ func preflight(backend string, cfg encoder.Config) error {
 	if _, err := exec.LookPath("gst-inspect-1.0"); err != nil {
 		return nil // can't check; the pipeline will say what's missing
 	}
-	need := []string{"videoconvert", "videorate", "h264parse", "gdppay", "fdsink"}
+	need, err := cfg.Elements()
+	if err != nil {
+		return err
+	}
 	switch backend {
 	case "gnome":
 		need = append(need, "pipewiresrc")
 	case "test":
 		need = append(need, "videotestsrc", "timeoverlay")
-	}
-	encElem := strings.Fields(cfg.Custom)
-	if len(encElem) == 0 {
-		if tmpl, ok := encoder.Presets[cfg.Encoder]; ok {
-			encElem = strings.Fields(tmpl)
-		}
-	}
-	if len(encElem) > 0 {
-		need = append(need, encElem[0])
 	}
 	var missing []string
 	for _, el := range need {
@@ -322,5 +316,6 @@ var packageHints = map[string]string{
 	"gdppay":       "Ubuntu: gstreamer1.0-plugins-bad | Fedora: gstreamer1-plugins-bad-free",
 	"x264enc":      "Ubuntu: gstreamer1.0-plugins-ugly | Fedora: gstreamer1-plugins-ugly (RPM Fusion); atau pakai -encoder openh264",
 	"openh264enc":  "Ubuntu: gstreamer1.0-plugins-bad | Fedora: gstreamer1-plugin-openh264",
-	"vah264enc":    "Ubuntu: gstreamer1.0-plugins-bad (1.22+) + driver VA-API | Fedora: gstreamer1-plugins-bad-free + mesa-va-drivers / intel-media-driver",
+	"vah264enc":    "Ubuntu: gstreamer1.0-plugins-bad + intel-media-va-driver-non-free (Intel) atau mesa-va-drivers (AMD); cek dengan vainfo, lalu rm -rf ~/.cache/gstreamer-1.0 | Fedora: gstreamer1-plugins-bad-free + intel-media-driver / mesa-va-drivers",
+	"vapostproc":   "Ubuntu: gstreamer1.0-plugins-bad + intel-media-va-driver-non-free (Intel) atau mesa-va-drivers (AMD); cek dengan vainfo, lalu rm -rf ~/.cache/gstreamer-1.0 | Fedora: gstreamer1-plugins-bad-free + intel-media-driver / mesa-va-drivers",
 }

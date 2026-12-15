@@ -71,12 +71,12 @@ func (c Config) Pipeline() (string, error) {
 	//    instead of adding latency when the encoder falls behind.
 	// 3. constrained-baseline H.264 is what every browser can decode.
 	// 4. gdppay frames each access unit for us (see package doc).
-	return strings.Join([]string{
+	parts := []string{
 		c.Source,
 		fmt.Sprintf("video/x-raw,width=%d,height=%d,max-framerate=%d/1", c.Width, c.Height, c.FPS),
-		"videoconvert",
-		"videorate",
-		fmt.Sprintf("video/x-raw,format=I420,framerate=%d/1", c.FPS),
+	}
+	parts = append(parts, c.convert()...)
+	parts = append(parts,
 		"queue max-size-buffers=2 max-size-bytes=0 max-size-time=0 leaky=downstream",
 		enc,
 		"video/x-h264,profile=constrained-baseline",
@@ -84,7 +84,50 @@ func (c Config) Pipeline() (string, error) {
 		"video/x-h264,stream-format=byte-stream,alignment=au",
 		"gdppay",
 		"fdsink fd=1 sync=false",
-	}, " ! "), nil
+	)
+	return strings.Join(parts, " ! "), nil
+}
+
+// convert turns the screen's BGRx frames into what the encoder takes.
+// This colour conversion is the heaviest step after encoding, so:
+//   - with VA-API it runs on the GPU (vapostproc) and the frames stay in
+//     GPU memory all the way into vah264enc;
+//   - otherwise videoconvert uses every CPU core (n-threads=0) and skips
+//     dithering, which only matters for low bit depths.
+func (c Config) convert() []string {
+	rate := fmt.Sprintf("framerate=%d/1", c.FPS)
+	if c.Custom == "" && c.Encoder == "va" {
+		return []string{
+			"videorate",
+			"video/x-raw," + rate,
+			"vapostproc",
+			"video/x-raw(memory:VAMemory),format=NV12",
+		}
+	}
+	return []string{
+		"videoconvert n-threads=0 dither=none",
+		"videorate",
+		"video/x-raw,format=I420," + rate,
+	}
+}
+
+// Elements lists the GStreamer elements the pipeline uses after the source,
+// so a missing plugin can be named before starting.
+func (c Config) Elements() ([]string, error) {
+	p, err := Config{Width: c.Width, Height: c.Height, FPS: c.FPS, BitrateKbps: c.BitrateKbps,
+		Encoder: c.Encoder, Custom: c.Custom, GOP: c.GOP, Source: "SOURCE"}.Pipeline()
+	if err != nil {
+		return nil, err
+	}
+	var els []string
+	for _, seg := range strings.Split(p, " ! ")[1:] {
+		f := strings.Fields(seg)
+		if len(f) == 0 || strings.Contains(f[0], "/") {
+			continue // caps filter, not an element
+		}
+		els = append(els, f[0])
+	}
+	return els, nil
 }
 
 // Run starts the pipeline and calls onFrame for every access unit until ctx

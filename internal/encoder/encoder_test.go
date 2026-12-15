@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -37,5 +38,37 @@ func TestReadGDP(t *testing.T) {
 	}
 	if !frames[0].Keyframe || frames[1].Keyframe || frames[1].PTS != 2000 {
 		t.Fatalf("bad frames: %+v", frames)
+	}
+}
+
+func TestPipelineConvert(t *testing.T) {
+	base := Config{Source: "videotestsrc", Width: 1280, Height: 800, FPS: 60, BitrateKbps: 4000, GOP: 60}
+
+	sw := base
+	sw.Encoder = "x264"
+	p, err := sw.Pipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(p, "videoconvert n-threads=0 dither=none ! videorate ! video/x-raw,format=I420,framerate=60/1") {
+		t.Fatalf("x264 pipeline: %s", p)
+	}
+
+	va := base
+	va.Encoder = "va"
+	p, err = va.Pipeline()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(p, "videoconvert") || !strings.Contains(p, "vapostproc ! video/x-raw(memory:VAMemory),format=NV12") {
+		t.Fatalf("va pipeline: %s", p)
+	}
+	els, err := va.Elements()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"videorate", "vapostproc", "queue", "vah264enc", "h264parse", "gdppay", "fdsink"}
+	if strings.Join(els, ",") != strings.Join(want, ",") {
+		t.Fatalf("elements = %v, want %v", els, want)
 	}
 }

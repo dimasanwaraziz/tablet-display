@@ -123,6 +123,8 @@ sudo ufw allow 8787/udp
 - **Resolusi:** `-size LEBARxTINGGI`, misalnya `-size 1280x800`. Halaman di tablet menampilkan ukuran yang pas untuk layarnya. Skala diatur di Settings > Displays.
 - **FPS:** `-fps 60` (default 30, maksimal 120). Lebih mulus, tapi PC meng-encode dua kali lebih banyak.
 - **Delay:** lewat Wi-Fi tidak bisa nol. Yang paling membantu: `-size` sesuai tablet, `-encoder va` (encode di GPU Intel/AMD), `-bitrate` lebih kecil, dan Wi-Fi 5 GHz.
+- **Beban PC:** konversi warna (BGRx ke YUV) memakai semua core CPU; di tes 2800x1840 dengan 4 core turun dari sekitar 10 ms ke 4 ms per frame. Dengan `-encoder va`, konversi dan encode sama-sama di GPU (`vapostproc` + `vah264enc`).
+- **Memasang encoder GPU (Ubuntu):** `sudo apt install vainfo gstreamer1.0-plugins-bad` plus `intel-media-va-driver-non-free` (Intel) atau `mesa-va-drivers` (AMD). Cek `vainfo | grep -i h264` harus ada `VAEntrypointEncSlice` atau `EncSliceLP`, lalu `rm -rf ~/.cache/gstreamer-1.0` dan `gst-inspect-1.0 vah264enc`.
 
 **Statistik (untuk debug).** Buka panel (ketuk pojok kanan atas 3x), tekan **Statistik**. Angka muncul di pojok kiri atas; tekan **Sembunyikan statistik** untuk menutupnya. Pilihan ini diingat oleh browser tablet.
 
