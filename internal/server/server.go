@@ -71,16 +71,20 @@ type Server struct {
 }
 
 type viewer struct {
-	pc      *webrtc.PeerConnection
-	track   *webrtc.TrackLocalStaticSample
-	writeMu sync.Mutex // keeps frames in order: catch-up burst, then live
-	started bool       // got a keyframe already; guarded by writeMu
-	remote  string
-	touches map[int]uint32      // browser pointerId -> touch slot
-	dc      *webrtc.DataChannel // ordered and reliable: clicks, touches, cursor pictures
-	fast    *webrtc.DataChannel // unordered, no retransmits: mouse moves, cursor positions
-	mu      sync.Mutex
-	link    linkStats // network quality from RTCP reports
+	pc        *webrtc.PeerConnection
+	track     *webrtc.TrackLocalStaticSample
+	writeMu   sync.Mutex // keeps frames in order: catch-up burst, then live
+	started   bool       // got a keyframe already; guarded by writeMu
+	remote    string
+	touches   map[int]uint32      // browser pointerId -> touch slot
+	dc        *webrtc.DataChannel // ordered and reliable: clicks, touches, cursor pictures
+	fast      *webrtc.DataChannel // unordered, no retransmits: mouse moves, cursor positions
+	mu        sync.Mutex
+	link      linkStats   // network quality from RTCP reports
+	in        inputTiming // guarded by mu
+	inq       []inputMsg  // input not yet given to GNOME; guarded by mu
+	injecting bool        // drainInput is running; guarded by mu
+	gone      bool        // removed: drop queued input; guarded by mu
 }
 
 // New creates the server and opens the WebRTC UDP port.
@@ -257,6 +261,7 @@ func (s *Server) removeViewer(v *viewer) {
 	}
 	// Lift any fingers still down, otherwise GNOME thinks they're pressed.
 	v.mu.Lock()
+	v.gone = true
 	for id, slot := range v.touches {
 		if in := s.cfg.Session.Input(); in != nil {
 			_ = in.TouchUp(slot)

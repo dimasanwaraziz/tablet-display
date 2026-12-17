@@ -129,6 +129,8 @@ sudo ufw allow 8787/udp
 - **Bitrate otomatis:** tablet melaporkan paket yang hilang dan waktu bolak-balik (rtt) sekitar sekali per detik. Kalau lebih dari 4% paket hilang atau rtt naik lebih dari 60 ms dari biasanya, batas bitrate turun 30% (paling rendah 1/8 dari `-bitrate`, minimal 300 kbps), jadi gambar sedikit buram sebentar tapi tidak tertinggal. Begitu Wi-Fi lega, batasnya naik lagi 15% per detik sampai `-bitrate`. Terminal mencatat setiap penurunan, dan statistik di tablet menampilkan batas yang sedang dipakai.
 - **Pulih cepat:** kalau tablet kehilangan gambar (paket hilang yang tidak terkirim ulang), PC langsung mengirim keyframe baru, paling sering sekali per detik.
 - **Kursor terpisah dari video:** seperti Chrome Remote Desktop, kursor PC tidak ikut di-encode. Aplikasi membaca layar langsung dari PipeWire beserta posisi dan gambar kursornya, lalu halaman tablet menggambar kursor itu di atas video. Bentuknya ikut berubah (panah, tangan, garis teks, panah resize), geraknya tidak menunggu frame video, dan menggerakkan mouse tidak membuat seluruh layar di-encode ulang. Kalau tablet dipakai dengan mouse, kursor langsung mengikuti mouse tablet. Posisi kursor dan gerakan mouse lewat jalur data yang tidak menunggu paket hilang dikirim ulang, karena posisi baru selalu menggantikan yang lama. Kalau library PipeWire tidak bisa dimuat, kursor kembali digambar di video. `-cursor-local=false` memaksa cara lama.
+- **Sentuhan tidak menumpuk:** gerakan jari, pena, dan mouse dikirim paling banyak satu per frame layar tablet, dan ditahan selama Wi-Fi belum selesai mengirim yang sebelumnya; begitu lancar, hanya posisi terbaru yang dikirim. Di PC, gerakan yang belum diambil GNOME diganti yang terbaru. Sentuh, lepas, klik, dan scroll tidak pernah dibuang dan tetap berurutan. Dulu setiap gerakan masuk antrean, jadi setelah Wi-Fi tersendat PC memutar ulang gerakan lama dan makin lama makin tertinggal.
+- **Buffer video dipulihkan otomatis:** tablet memantau buffer video browser. Kalau buffer yang dituju browser tetap di atas 150 ms selama 5 detik, tablet menyambung ulang sendiri (paling sering sekali per menit) supaya buffer kosong lagi. Gambar hilang sekitar 1 detik lalu langsung muncul karena PC mengirim gambar terakhir.
 - **Cara kerjanya:** encoder berjalan sebagai proses anak dari binary yang sama dan memuat library GStreamer langsung, supaya bitrate bisa diubah dan keyframe bisa diminta saat berjalan. Kalau library itu tidak bisa dimuat, aplikasi kembali memakai `gst-launch-1.0` tanpa bitrate otomatis.
 - **Beban PC:** konversi warna (BGRx ke YUV) memakai semua core CPU; di tes 2800x1840 dengan 4 core turun dari sekitar 10 ms ke 4 ms per frame. Dengan `-encoder va`, konversi dan encode sama-sama di GPU (`vapostproc` + `vah264enc`).
 - **Memasang encoder GPU (Ubuntu):** `sudo apt install vainfo gstreamer1.0-plugins-bad` plus `intel-media-va-driver-non-free` (Intel) atau `mesa-va-drivers` (AMD). Cek `vainfo | grep -i h264` harus ada `VAEntrypointEncSlice` atau `EncSliceLP`, lalu `rm -rf ~/.cache/gstreamer-1.0` dan `gst-inspect-1.0 vah264enc`.
@@ -140,8 +142,12 @@ sudo ufw allow 8787/udp
 | Perkiraan delay | antrian PC + setengah rtt + buffer + decode + 1 frame. Perkiraan, tanpa waktu tangkap layar dan tampil di layar tablet. |
 | PC | fps yang keluar dari encoder (turun saat layar diam, maksimal sebesar `-fps`) dan antrian (berapa ms encoder tertinggal; 0 = sanggup). |
 | Wi-Fi | rtt lewat data channel, paket hilang, bitrate yang diterima, dan batas bitrate yang sedang dipakai PC. |
-| Tablet | fps yang di-decode, jitter buffer, waktu decode per frame, frame yang dibuang. |
+| Tablet | fps yang di-decode, jitter buffer (dan targetnya; berapa kali tablet sudah menyambung ulang untuk mengosongkannya), waktu decode per frame, frame yang dibuang. |
+| Video | tiba→tampil: lama frame di tablet dari diterima sampai tampil. Tertinggal: seberapa jauh frame sekarang di belakang frame tercepat sejak tersambung; kalau angka ini terus naik, delay menumpuk di suatu tempat. |
+| Input | pesan input per detik, data yang belum terkirim di saluran input (harus dekat 0), dan rtt lewat saluran cepat. Rtt biasa jauh di atas rtt cepat berarti saluran input tertahan. |
 | Penyebab utama | tebakan kasar dari angka di atas, dengan saran. |
+
+Selama statistik tampil, angka yang sama ditulis ke terminal PC setiap 5 detik (baris `statistik ...`), bersama lama PC menyuntikkan input ke GNOME dan antrean data dari PC ke tablet.
 
 ## Keamanan
 

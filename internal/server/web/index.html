@@ -70,6 +70,7 @@ async function connect() {
   clearTimeout(retryTimer);
   if (pc) { try { pc.close(); } catch (e) {} }
   setStatus("Menyambungkan…");
+  prev = null; // a new connection counts from zero
   try {
     const r = await fetch(api("/api/info"));
     if (!r.ok) throw new Error(await r.text());
@@ -79,15 +80,19 @@ async function connect() {
     pc.addTransceiver("video", { direction: "recvonly" });
     dc = pc.createDataChannel("input", { ordered: true });
     dc.onmessage = onServerMessage;
+    watchQueue(dc);
     // Mouse moves and cursor positions: a newer one replaces an older one,
     // so never wait for a lost packet to be sent again.
     fast = pc.createDataChannel("fast", { ordered: false, maxRetransmits: 0 });
     fast.onmessage = onServerMessage;
+    watchQueue(fast);
+    moves.clear();
     pc.ontrack = (e) => {
       // Ask the browser to play as soon as frames arrive (Chrome).
       try { e.receiver.playoutDelayHint = 0; } catch (_) {}
       try { e.receiver.jitterBufferTarget = 0; } catch (_) {}
       video.srcObject = e.streams[0] || new MediaStream([e.track]);
+      vt.base = null; // new stream: new RTP clock
       video.play().catch(() => {});
     };
     pc.onconnectionstatechange = () => {
@@ -128,11 +133,49 @@ function retry(msg) {
 
 // ---- input --------------------------------------------------------------
 
-function sendRaw(m) { if (dc && dc.readyState === "open") dc.send(JSON.stringify(m)); }
+let inSent = 0, inMaxQ = 0; // for the stats panel: messages sent, biggest queue
+function sendRaw(m) {
+  if (!dc || dc.readyState !== "open") return;
+  dc.send(JSON.stringify(m));
+  inSent++;
+  inMaxQ = Math.max(inMaxQ, dc.bufferedAmount);
+}
 function send(m) { if (info && info.input) sendRaw(m); }
 function sendFast(m) {
   if (!info || !info.input) return;
   if (fast && fast.readyState === "open") fast.send(JSON.stringify(m)); else sendRaw(m);
+}
+
+// Moves are many and only the newest matters. Send at most one per pointer
+// per screen frame, and none while the channel is still holding unsent
+// data (slow Wi-Fi): the newest move waits and goes out when it drains.
+// Otherwise every finger move queues up and the PC replays them seconds
+// late. Down, up, clicks and wheel are never dropped.
+const moveQueueLimit = 2048; // bytes, about 40 moves
+const moves = new Map(); // pointer key -> newest unsent move
+let moveFrame = 0;
+function busy(ch) { return ch && ch.readyState === "open" && ch.bufferedAmount > moveQueueLimit; }
+function queueMove(key, m) {
+  moves.set(key, m);
+  if (!moveFrame) moveFrame = requestAnimationFrame(flushMoves);
+}
+function flushMoves() {
+  moveFrame = 0;
+  for (const [key, m] of moves) {
+    if (busy(m.t === "pm" ? fast : dc)) continue; // bufferedamountlow brings us back
+    moves.delete(key);
+    if (m.t === "pm") sendFast(m); else send(m);
+  }
+}
+function flushMove(key) { // before a down/up, so the PC sees the last position first
+  const m = moves.get(key);
+  if (!m) return;
+  moves.delete(key);
+  if (m.t === "pm") sendFast(m); else send(m);
+}
+function watchQueue(ch) {
+  ch.bufferedAmountLowThreshold = moveQueueLimit / 2;
+  ch.onbufferedamountlow = () => { if (moves.size && !moveFrame) moveFrame = requestAnimationFrame(flushMoves); };
 }
 
 // Map a pointer event to 0..1 inside the picture (object-fit: contain adds bars).
@@ -194,14 +237,14 @@ video.addEventListener("pointerdown", (e) => {
   e.preventDefault();
   video.setPointerCapture(e.pointerId);
   const p = norm(e);
-  if (isTouch(e)) send({ t: "td", id: e.pointerId, x: p.x, y: p.y });
-  else send({ t: "pd", b: e.button, x: p.x, y: p.y });
+  if (isTouch(e)) { flushMove(e.pointerId); send({ t: "td", id: e.pointerId, x: p.x, y: p.y }); }
+  else { flushMove("m"); send({ t: "pd", b: e.button, x: p.x, y: p.y }); }
 });
 video.addEventListener("pointermove", (e) => {
   const p = norm(e);
-  if (isTouch(e)) send({ t: "tm", id: e.pointerId, x: p.x, y: p.y });
+  if (isTouch(e)) queueMove(e.pointerId, { t: "tm", id: e.pointerId, x: p.x, y: p.y });
   else {
-    sendFast({ t: "pm", x: p.x, y: p.y });
+    queueMove("m", { t: "pm", x: p.x, y: p.y });
     if (cur && info && info.input) {
       // Draw it here at once; the PC's own report arrives a round trip later.
       cur.x = p.x; cur.y = p.y; cur.v = true; localMoveAt = performance.now();
@@ -211,13 +254,14 @@ video.addEventListener("pointermove", (e) => {
 });
 function up(e) {
   const p = norm(e);
-  if (isTouch(e)) send({ t: "tu", id: e.pointerId });
-  else if (e.type === "pointerup") send({ t: "pu", b: e.button, x: p.x, y: p.y });
+  if (isTouch(e)) { flushMove(e.pointerId); send({ t: "tu", id: e.pointerId }); }
+  else if (e.type === "pointerup") { flushMove("m"); send({ t: "pu", b: e.button, x: p.x, y: p.y }); }
 }
 video.addEventListener("pointerup", up);
 video.addEventListener("pointercancel", up);
 video.addEventListener("wheel", (e) => {
   e.preventDefault();
+  flushMove("m");
   send({ t: "w", dx: Math.sign(e.deltaX), dy: Math.sign(e.deltaY) });
 }, { passive: false });
 video.addEventListener("contextmenu", (e) => e.preventDefault());
@@ -256,12 +300,33 @@ document.getElementById("corner").addEventListener("pointerdown", () => {
 const statsEl = document.getElementById("stats");
 const statsBtn = document.getElementById("statsBtn");
 let statsOn = localStorage.getItem("td-stats") === "1";
-let srv = null, rtt = null, prev = null, statsTimer = null;
+let srv = null, rtt = null, rttFast = null, prev = null, statsTicks = 0;
+
+// Per shown frame (Chrome, Safari): how long it spent on the tablet from
+// arriving to being on screen, and how far it is behind the best frame
+// so far ("tertinggal"). The second one is what grows when delay piles up
+// anywhere between the PC and the screen.
+const vt = { n: 0, sum: 0, max: 0, lag: 0, base: null, rtp: 0, ext: 0 };
+function onVideoFrame(_, md) {
+  if (md.receiveTime > 0 && md.rtpTimestamp != null) {
+    if (vt.base == null) { vt.rtp = md.rtpTimestamp; vt.ext = 0; }
+    vt.ext += (md.rtpTimestamp - vt.rtp) | 0; // 32-bit wrap-safe
+    vt.rtp = md.rtpTimestamp;
+    const shown = md.expectedDisplayTime - md.receiveTime;
+    const age = md.expectedDisplayTime - vt.ext / 90;
+    if (vt.base == null || age < vt.base) vt.base = age;
+    vt.n++; vt.sum += shown; vt.max = Math.max(vt.max, shown);
+    vt.lag = age - vt.base;
+  }
+  video.requestVideoFrameCallback(onVideoFrame);
+}
+if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(onVideoFrame);
 
 function onServerMessage(e) {
   let m;
   try { m = JSON.parse(e.data); } catch (_) { return; }
-  if (m.t === "pong") rtt = performance.now() - m.c;
+  if (m.t === "pong" && m.f) rttFast = performance.now() - m.c;
+  else if (m.t === "pong") rtt = performance.now() - m.c;
   else if (m.t === "stats") srv = m;
   else if (m.t === "cur") onCursor(m);
 }
@@ -271,16 +336,32 @@ function setStatsOn(on) {
   localStorage.setItem("td-stats", on ? "1" : "0");
   statsBtn.textContent = on ? "Sembunyikan statistik" : "Statistik";
   statsEl.classList.toggle("hidden", !on);
-  clearInterval(statsTimer);
-  prev = null;
-  if (on) { statsTimer = setInterval(tickStats, 1000); tickStats(); }
+  if (on) tickStats();
 }
 statsBtn.onclick = () => setStatsOn(!statsOn);
 
 const fmt = (x, d = 0) => (x == null || !isFinite(x)) ? "-" : x.toFixed(d);
 
+// The video buffer on the tablet should stay near zero. If what the browser
+// aims for stays high
+// for several seconds (Chrome grew it after a bad patch of Wi-Fi and is slow
+// to shrink it), connect again: a new connection starts with an empty
+// buffer, and the PC sends the current picture at once.
+const bufHighMs = 150, bufHighSecs = 5, recoverEvery = 60000;
+let bufHighFor = 0, lastRecover = -1e9, recoveries = 0;
+function checkBuffer(buf) {
+  if (buf == null) return; // no frames this second: nothing to judge
+  bufHighFor = buf > bufHighMs ? bufHighFor + 1 : 0;
+  const now = performance.now();
+  if (bufHighFor < bufHighSecs || now - lastRecover < recoverEvery) return;
+  bufHighFor = 0; lastRecover = now; recoveries++;
+  sendRaw({ t: "log", m: "buffer video " + Math.round(buf) + " ms selama " + bufHighSecs + " detik, sambung ulang untuk mengosongkannya" });
+  setTimeout(connect, 100); // let the log message go out first
+}
+
 async function tickStats() {
   sendRaw({ t: "ping", c: performance.now() });
+  if (fast && fast.readyState === "open") fast.send(JSON.stringify({ t: "ping", c: performance.now(), f: 1 }));
   if (!pc) return;
   let inb = null;
   try {
@@ -289,7 +370,7 @@ async function tickStats() {
     });
   } catch (_) {}
   const now = performance.now();
-  let fps = null, buf = null, dec = null, lossPct = null, kbps = null, dropped = null;
+  let fps = null, buf = null, bufTarget = null, dec = null, lossPct = null, kbps = null, dropped = null;
   if (inb) {
     if (prev) {
       const dt = (now - prev.at) / 1000;
@@ -299,6 +380,7 @@ async function tickStats() {
       const dLost = (inb.packetsLost || 0) - prev.lost;
       fps = inb.framesPerSecond != null ? inb.framesPerSecond : dFrames / dt;
       if (dEmit > 0) buf = ((inb.jitterBufferDelay || 0) - prev.jbDelay) / dEmit * 1000;
+      if (dEmit > 0 && inb.jitterBufferTargetDelay != null) bufTarget = (inb.jitterBufferTargetDelay - prev.jbTarget) / dEmit * 1000;
       if (dFrames > 0 && inb.totalDecodeTime != null) dec = (inb.totalDecodeTime - prev.decTime) / dFrames * 1000;
       if (dRecv + dLost > 0) lossPct = Math.max(0, dLost) / (dRecv + Math.max(0, dLost)) * 100;
       kbps = ((inb.bytesReceived || 0) - prev.bytes) * 8 / 1000 / dt;
@@ -306,7 +388,7 @@ async function tickStats() {
     dropped = inb.framesDropped;
     prev = {
       at: now, framesDecoded: inb.framesDecoded || 0, emitted: inb.jitterBufferEmittedCount || 0,
-      jbDelay: inb.jitterBufferDelay || 0, decTime: inb.totalDecodeTime || 0,
+      jbDelay: inb.jitterBufferDelay || 0, jbTarget: inb.jitterBufferTargetDelay || 0, decTime: inb.totalDecodeTime || 0,
       recv: inb.packetsReceived || 0, lost: inb.packetsLost || 0, bytes: inb.bytesReceived || 0,
     };
   }
@@ -324,15 +406,29 @@ async function tickStats() {
   else if ((rtt != null && rtt > 60) || (lossPct != null && lossPct > 1)) cause = "Wi-Fi (sinyal/ramai: coba 5 GHz atau -bitrate lebih kecil)";
   else if ((buf != null && buf > 80) || (dec != null && dec > 25) || (srv && fps != null && fps < srv.fps * 0.8)) cause = "tablet (decode/tampil lambat: coba -size lebih kecil)";
 
-  statsEl.textContent =
+  const shown = vt.n ? vt.sum / vt.n : null, shownMax = vt.n ? vt.max : null;
+  vt.n = vt.sum = vt.max = 0;
+  const q = dc ? dc.bufferedAmount : null, qMax = inMaxQ, sent = inSent;
+  inMaxQ = 0; inSent = 0;
+  // Chrome's target is steady; the delay of one second's frames swings.
+  checkBuffer(bufTarget != null ? bufTarget : buf);
+  if (!statsOn) return;
+
+  const text =
     "Perkiraan delay  ~" + fmt(est) + " ms\n" +
     "PC      " + fmt(srv && srv.fps) + " fps (maks " + fmt(srv && srv.target) + ", turun saat layar diam)  antrian " + fmt(lag) + " ms\n" +
     "Wi-Fi   rtt " + fmt(rtt) + " ms  hilang " + fmt(lossPct, 1) + "%  " + fmt(kbps) + " kbps" + (srv && srv.limit ? " (batas " + fmt(srv.limit) + ")" : "") + "\n" +
-    "Tablet  " + fmt(fps) + " fps  buffer " + fmt(buf) + " ms  decode " + fmt(dec, 1) + " ms  drop " + fmt(dropped) + "\n" +
+    "Tablet  " + fmt(fps) + " fps  buffer " + fmt(buf) + " ms (target " + fmt(bufTarget) + ", disambung ulang " + recoveries + "x)  decode " + fmt(dec, 1) + " ms  drop " + fmt(dropped) + "\n" +
+    "Video   tiba→tampil " + fmt(shown) + " ms (maks " + fmt(shownMax) + ")  tertinggal +" + fmt(vt.base == null ? null : vt.lag) + " ms dari frame terbaik\n" +
+    "Input   " + sent + " pesan/s  antrean " + fmt(q) + " B (maks " + qMax + ")  rtt cepat " + fmt(rttFast) + " ms\n" +
     "Kursor  " + cursorText() + "\n" +
     "Penyebab utama: " + cause;
+  statsEl.textContent = text;
+  // Every 5 s the same numbers go to the PC's terminal too.
+  if (++statsTicks % 5 === 0) sendRaw({ t: "log", m: text.split("\n").slice(0, -2).join(" | ").replace(/ +/g, " ") });
 }
 
+setInterval(tickStats, 1000);
 setStatsOn(statsOn);
 connect();
 </script>
